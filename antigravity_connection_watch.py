@@ -1,0 +1,369 @@
+"""Sample Windows TCP routes of launched clients and installed clients with an active port."""
+
+from collections import defaultdict, deque
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes as w
+import ipaddress
+import os
+from pathlib import Path
+import socket
+import time
+
+from antigravity_clients import _GUI_NAMES, _PACKAGES
+
+
+_CLASH_IMAGES = {"verge-mihomo.exe", "verge-mihomo-alpha.exe", "mihomo.exe", "clash.exe",
+                 "clash-meta.exe", "clash-win64.exe"}
+
+
+def _store_alias(client, path):
+    if client not in _PACKAGES:
+        return None
+    family, aliases = _PACKAGES[client]
+    directory = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps"
+    if path.parent in (directory, directory / family) and path.name.lower() in aliases:
+        return family
+    return None
+
+
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [
+        ("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD),
+        ("heap", ctypes.c_size_t), ("module", w.DWORD), ("threads", w.DWORD),
+        ("parent", w.DWORD), ("priority", w.LONG), ("flags", w.DWORD),
+        ("name", w.WCHAR * 260),
+    ]
+
+
+class _Tcp4(ctypes.Structure):
+    _fields_ = [
+        ("state", w.DWORD), ("local", ctypes.c_ubyte * 4), ("local_port", w.DWORD),
+        ("remote", ctypes.c_ubyte * 4), ("remote_port", w.DWORD), ("pid", w.DWORD),
+    ]
+
+
+class _Tcp6(ctypes.Structure):
+    _fields_ = [
+        ("local", ctypes.c_ubyte * 16), ("local_scope", w.DWORD), ("local_port", w.DWORD),
+        ("remote", ctypes.c_ubyte * 16), ("remote_scope", w.DWORD), ("remote_port", w.DWORD),
+        ("state", w.DWORD), ("pid", w.DWORD),
+    ]
+
+
+def _bind(dll, name, result, *args):
+    function = getattr(dll, name)
+    function.argtypes, function.restype = args, result
+    return function
+
+
+class _WindowsTables:
+    def __init__(self):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        iphelper = ctypes.WinDLL("iphlpapi")
+        ptr = ctypes.POINTER
+        self.snapshot = _bind(kernel, "CreateToolhelp32Snapshot", w.HANDLE, w.DWORD, w.DWORD)
+        self.first = _bind(kernel, "Process32FirstW", w.BOOL, w.HANDLE, ptr(_ProcessEntry))
+        self.next = _bind(kernel, "Process32NextW", w.BOOL, w.HANDLE, ptr(_ProcessEntry))
+        self.close = _bind(kernel, "CloseHandle", w.BOOL, w.HANDLE)
+        self.open_process = _bind(kernel, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+        self.times = _bind(kernel, "GetProcessTimes", w.BOOL, w.HANDLE, *([ptr(w.FILETIME)] * 4))
+        self.query_path = _bind(kernel, "QueryFullProcessImageNameW", w.BOOL, w.HANDLE,
+                                w.DWORD, w.LPWSTR, ptr(w.DWORD))
+        self.query_family = _bind(kernel, "GetPackageFamilyName", w.LONG, w.HANDLE, ptr(w.UINT), w.LPWSTR)
+        self.session_id = _bind(kernel, "ProcessIdToSessionId", w.BOOL, w.DWORD, ptr(w.DWORD))
+        self.session = self.session_of(os.getpid())
+        self.tcp = _bind(iphelper, "GetExtendedTcpTable", w.DWORD, w.LPVOID, ptr(w.DWORD),
+                         w.BOOL, w.ULONG, w.DWORD, w.ULONG)
+
+    def processes(self):
+        handle = self.snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        rows = {}
+        try:
+            entry = _ProcessEntry()
+            entry.size = ctypes.sizeof(entry)
+            more = self.first(handle, ctypes.byref(entry))
+            while more:
+                rows[entry.pid] = (entry.parent, entry.name)
+                more = self.next(handle, ctypes.byref(entry))
+            if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(ctypes.get_last_error())
+            return rows
+        finally:
+            self.close(handle)
+
+    def born(self, handle):
+        times = [w.FILETIME() for _ in range(4)]
+        if not self.times(handle, *(ctypes.byref(value) for value in times)):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+    def pin(self, pid, handles):
+        handle = self.open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            handles.callback(self.close, handle)
+            return self.born(handle)
+        return None  # Process already exited or its identity is inaccessible.
+
+    def session_of(self, pid):
+        value = w.DWORD()
+        return value.value if self.session_id(pid, ctypes.byref(value)) else None
+
+    def matches_image(self, pid, client, path, family):
+        if self.session is None or self.session_of(pid) != self.session:
+            return False
+        handle = self.open_process(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            length = w.DWORD(32768)
+            image = ctypes.create_unicode_buffer(length.value)
+            if not self.query_path(handle, 0, image, ctypes.byref(length)):
+                return False
+            actual = Path(image.value)
+            if actual == path:
+                return True
+            if not family or actual.parent.name.lower() != "app" or actual.name.lower() not in _GUI_NAMES[client]:
+                return False
+            size = w.UINT(256)
+            name = ctypes.create_unicode_buffer(size.value)
+            return self.query_family(handle, ctypes.byref(size), name) == 0 and name.value == family
+        finally:
+            self.close(handle)
+
+    def connections(self, pids, proxy_pids=(), peer_pids=None):
+        result = set()
+        local_clients, local_proxies = {}, {}
+        for family, row_type in ((socket.AF_INET, _Tcp4), (socket.AF_INET6, _Tcp6)):
+            size = w.DWORD()
+            buffer = None
+            for _ in range(5):
+                error = self.tcp(buffer, ctypes.byref(size), False, family, 4, 0)  # OWNER_PID_CONNECTIONS
+                if error == 122:  # ERROR_INSUFFICIENT_BUFFER; table may grow between calls.
+                    buffer = ctypes.create_string_buffer(size.value)
+                    continue
+                if error:
+                    raise ctypes.WinError(error)
+                break
+            else:
+                raise OSError("TCP table changed during sampling")
+            count = w.DWORD.from_buffer(buffer).value
+            offset = ctypes.sizeof(w.DWORD)
+            stride = ctypes.sizeof(row_type)
+            if offset + count * stride > len(buffer):
+                raise ValueError("Incomplete TCP table")
+            for index in range(count):
+                row = row_type.from_buffer(buffer, offset + index * stride)
+                if row.state not in (3, 5) or (row.pid not in pids and row.pid not in proxy_pids):
+                    continue
+                address = ipaddress.ip_address(bytes(row.remote))
+                if address.version == 6:
+                    if address.ipv4_mapped:
+                        address = address.ipv4_mapped
+                    elif row.remote_scope:
+                        address = ipaddress.ip_address(f"{address}%{row.remote_scope}")
+                endpoint = (row.pid, address, socket.ntohs(row.remote_port & 0xffff))
+                if row.pid in pids:
+                    result.add(endpoint)
+                if peer_pids is not None and address.is_loopback and row.state == 5:
+                    # Match both directions of this exact established TCP connection. An
+                    # ordinary IPC server using a familiar proxy port is not evidence.
+                    local_ip = ipaddress.ip_address(bytes(row.local))
+                    if local_ip.version == 6 and local_ip.ipv4_mapped:
+                        local_ip = local_ip.ipv4_mapped
+                    local = (local_ip, row.local_port)
+                    remote = (address, row.remote_port)
+                    if row.pid in pids:
+                        local_clients[local, remote] = endpoint
+                    if row.pid in proxy_pids:
+                        local_proxies[remote, local] = row.pid
+        if peer_pids is not None:
+            for pair in local_clients.keys() & local_proxies.keys():
+                peer_pids[local_clients[pair]] = local_proxies[pair]
+        return result
+
+
+def _owners(rows, seeds, identity):
+    """Attribute only while an observed parent/child identity still matches its creation time."""
+    children = defaultdict(list)
+    for pid, (parent, _) in rows.items():
+        children[parent].append(pid)
+    owners = {pid: (client, born) for pid, (client, born) in seeds.items()
+              if pid in rows and identity(pid) == born}
+    pending = deque(owners)
+    while pending:
+        parent = pending.popleft()
+        client, parent_born = owners[parent]
+        for pid in children[parent]:
+            if pid in owners:
+                continue
+            born = identity(pid)
+            if born is not None and born >= parent_born:
+                owners[pid] = (client, born)
+                pending.append(pid)
+    return owners
+
+
+class ConnectionWatch:
+    def __init__(self):
+        self._api = None
+        self._roots = {}
+        self._known = {}
+        self._seen = set()
+        self._error = ""
+        self._next_poll = 0.0
+        self.other_proxies = {}
+        self.connected = set()
+
+    def track(self, client, popen):
+        if popen is not None:
+            self._roots[client] = popen
+            self._next_poll = 0.0
+
+    def poll(self, journal, ports, *, active_paths=None, core_pids=None):
+        now = time.monotonic()
+        active = ports if active_paths is None else active_paths.keys() & ports.keys()
+        self.connected.intersection_update(active)
+        self.other_proxies = {c: value for c, value in self.other_proxies.items() if c in active}
+        if (not active_paths and not self._known and not self._roots) or now < self._next_poll:
+            return
+        self._next_poll = now + 3
+        try:
+            if self._api is None:
+                self._api = _WindowsTables()
+            self._sample(journal, ports, active_paths, core_pids)
+        except Exception as exc:
+            self.other_proxies.clear()
+            self.connected.clear()
+            # Observability is optional; API/access failures must not break the proxy worker.
+            code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or ""
+            error = f"{type(exc).__name__} {code}".strip()
+            if self._error != error and journal.event(None, "进程 TCP 采样失败", detail=error):
+                self._error = error
+        else:
+            if self._error and journal.event(None, "进程 TCP 采样恢复"):
+                self._error = ""
+
+    def _sample(self, journal, ports, active_paths, core_pids):
+        api = self._api
+        rows = api.processes()
+        seeds = {}
+        exited = {}
+        for client, process in list(self._roots.items()):
+            if client not in ports:
+                del self._roots[client]
+                continue
+            if process.poll() is not None:
+                del self._roots[client]
+                exited[client] = process.pid
+                continue
+            born = api.born(int(process._handle))
+            if born is None:
+                raise OSError("Cannot identify launched process")
+            seeds[process.pid] = (client, born)
+        with ExitStack() as handles:
+            created = {}
+
+            def identity(pid):
+                if pid not in created:
+                    created[pid] = api.pin(pid, handles)
+                return created[pid]
+
+            candidates = defaultdict(list)
+            for client, value in (active_paths or {}).items():
+                if not value or client not in ports:
+                    continue
+                path = Path(value)
+                family = _store_alias(client, path)
+                names = _GUI_NAMES[client] if family else {path.name.lower()}
+                for name in names:
+                    candidates[name].append((client, path, family))
+            installations = {}
+            for pid, (_, name) in rows.items():
+                if pid in seeds:
+                    continue
+                for client, path, family in candidates.get(name.lower(), ()):
+                    born = identity(pid)
+                    if born is not None and api.matches_image(pid, client, path, family):
+                        seeds[pid] = (client, born)
+                        if self._known.get(pid) != seeds[pid]:
+                            installations[pid] = seeds[pid]
+                        break
+            owners = _owners(rows, seeds, identity)
+            # A surviving helper may lose its parent between polls. Prefer a newly
+            # verified application's tree over the helper's previous attribution.
+            retained = {pid: owner for pid, owner in self._known.items()
+                        if pid not in owners and pid in rows and owner[0] in ports and
+                        (active_paths is None or owner[0] in active_paths or owner[0] in self._roots)}
+            if retained:
+                owners = _owners(rows, {**retained, **owners}, identity)
+            discovered = {}
+            for pid, (client, born) in installations.items():
+                parent = owners.get(rows[pid][0])
+                if parent and parent[0] == client and parent[1] <= born:
+                    continue
+                if client not in discovered or born < discovered[client][0]:
+                    discovered[client] = (born, pid)
+            proxy_pids = {pid for pid, (_, name) in rows.items()
+                          if name.lower() in _CLASH_IMAGES or name.lower() == "antiwall.core.exe"}
+            expected_pids = core_pids or {}
+            proxy_pids.update(expected_pids.values())
+            peer_pids = {}
+            sockets = api.connections(owners, proxy_pids, peer_pids) if owners else ()
+        previous_clients = {client for client, _ in self._known.values()}
+        self._known = owners
+        for client, pid in exited.items():
+            journal.event(client, "从 Anti.Wall 启动的进程已退出", detail=f"PID={pid}")
+        current_clients = {client for client, _ in owners.values()}
+        for client in (previous_clients & ports.keys()) - current_clients - exited.keys():
+            journal.event(client, "已跟踪的客户端进程均已退出")
+        for client, (_, pid) in discovered.items():
+            journal.event(client, "检测到独立启动的客户端进程", detail=f"PID={pid}；已按安装路径恢复监测")
+        current = set()
+        other_proxies = {}
+        connected = set()
+        for pid, address, port in sorted(sockets, key=lambda s: (s[0], str(s[1]), s[2])):
+            client, born = owners[pid]
+            proxy_port = ports.get(client)
+            peer = peer_pids.get((pid, address, port))
+            other = None
+            if address.is_loopback:
+                image = rows.get(peer, (None, ""))[1].lower()
+                active = active_paths is None or client in active_paths
+                own_endpoint = port == proxy_port and str(address) == "127.0.0.1"
+                expected = expected_pids.get(client)
+                own_peer = (peer is not None and expected == peer if core_pids is not None
+                            else image == "antiwall.core.exe")
+                if own_endpoint and own_peer:
+                    if active:
+                        connected.add(client)
+                elif peer is not None and (image == "antiwall.core.exe" or peer in expected_pids.values()):
+                    other = "Anti.Wall"
+                elif image in _CLASH_IMAGES:
+                    other = "Clash"
+                else:
+                    continue  # Unverified private port, incomplete handshake or ordinary IPC.
+                if other and active:
+                    other_proxies.setdefault(client, f"{other} :{port}")
+            key = (client, born, pid, address, port, other)
+            if key not in self._seen:
+                host = f"[{address}]" if address.version == 6 else str(address)
+                detail = f"进程={rows[pid][1]} PID={pid} 对端={host}:{port}"
+                if other:
+                    action = "进程连接其他本地代理"
+                    detail += f"；{other}（{rows.get(peer, (None, ''))[1]}）"
+                elif address.is_loopback:
+                    action = "进程连接专用端口"
+                else:
+                    action = "观察到非回环 TCP"
+                    detail += "（套接字对端非专用端口，可能经过系统网络转发）"
+                if not journal.event(client, action, port=proxy_port, detail=detail):
+                    continue
+            current.add(key)
+        for client in self.other_proxies.keys() - other_proxies.keys():
+            journal.event(client, "当前未再观察到其他本地代理连接")
+        self.other_proxies = other_proxies
+        self.connected = connected
+        self._seen = current

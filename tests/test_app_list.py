@@ -1,0 +1,88 @@
+import sys
+import stat
+import tkinter as tk
+import unittest
+from pathlib import Path
+from queue import Queue
+from unittest.mock import patch
+
+from antigravity_app_list import AppEditor, AppList, _icon_pixels
+from antigravity_clients import default_client_path
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows Store application aliases")
+class InstalledAppIconTests(unittest.TestCase):
+    def test_store_execution_aliases_supply_real_icon_pixels(self):
+        aliases = [default_client_path(client) for client in ("claude", "codex")]
+        aliases = [path for path in aliases if path and path.is_file()
+                   and path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_APPEXECLINK]
+        if not aliases:
+            self.skipTest("No Claude or Codex Windows Store alias installed")
+        for path in aliases:
+            with self.subTest(path=path):
+                data = _icon_pixels(path, 22)
+                self.assertIsNotNone(data)
+                pixels = data.split(b"\n", 3)[3]
+                self.assertEqual(len(pixels), 22 * 22 * 3)
+                self.assertGreater(len(set(pixels)), 1)
+
+
+class AppListUiTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        self.root.geometry("920x320+10000+10000")
+        self.addCleanup(self.root.destroy)
+
+    def test_routes_are_independent_and_refresh_retains_scrolled_rows(self):
+        calls = []
+        listing = AppList(self.root, *[lambda key, op=op: calls.append((op, key))
+                                       for op in ("select", "toggle", "launch", "edit", "remove")])
+        listing.pack(fill="x")
+        apps = {f"app-{n}": {"name": f"应用 {n}", "port": 18000 + n} for n in range(10)}
+        states = {"app-7": {"enabled": True, "choice": ("group", "node")}}
+        listing.render(apps, states, "app-1")
+        self.root.update()
+        row = listing.rows["app-7"]
+        self.assertIn("等待", row.status["text"])
+        listing.render(apps, states, "app-7", observed={"app-7": "connected"})
+        self.root.update()
+        self.assertIn("已连接", row.status["text"])
+        self.assertGreater(listing.canvas.yview()[0], 0)
+        view = listing.canvas.yview()
+        listing.render(apps, states, "app-7", observed={"app-7": "Clash :7897"})
+        self.assertIn("Clash", row.status["text"])
+        self.assertIs(listing.rows["app-7"], row)
+        self.assertEqual(listing.canvas.yview(), view)
+        self.assertEqual(row.node["text"], "node")
+        row.toggle_proxy(None)
+        row.launch.invoke()
+        self.assertEqual(calls, [("toggle", "app-7"), ("launch", "app-7")])
+        self.assertFalse(listing.rows["app-1"].launch.instate(("!disabled",)))
+        listing.render({}, {}, None)
+        self.assertFalse(row.winfo_exists())
+
+    def test_editor_preserves_user_name_mode_and_values_after_failed_save(self):
+        with patch("antigravity_app_list._ProgramScan") as scan_class:
+            scan_class.return_value.results = Queue()
+            apps = [("Example", sys.executable)]
+            scan_class.return_value.results.put(apps)
+            calls = []
+            editor = AppEditor(self.root, {"name": "自定义", "path": "", "launch_mode": "chromium"},
+                               lambda *values: calls.append(values))
+            editor.after_cancel(editor.timer)
+            editor.read_scan()
+            editor.installed.current(0)
+            editor.choose_installed()
+            self.assertEqual(editor.name.get(), "自定义")
+            editor.submit()
+            self.assertEqual(calls, [("自定义", sys.executable, "chromium")])
+            self.assertTrue(editor.pending)
+            editor.failed("此程序已添加。")
+            self.assertFalse(editor.pending)
+            self.assertEqual(editor.path.get(), str(Path(sys.executable)))
+            self.assertEqual(editor.hint.get(), "此程序已添加。")
+            editor.close()
+            scan_class.return_value.close.assert_called_once()
