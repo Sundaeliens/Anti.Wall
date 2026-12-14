@@ -21,7 +21,8 @@ guard_build.mkdir(parents=True, exist_ok=True)
 guard_exe = guard_build / "AntiWallGuard.exe"
 compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/optimize+",
-                "/out:" + str(guard_exe), str(entry.with_name("AntiWallGuard.cs"))], check=True)
+                "/out:" + str(guard_exe), str(entry.with_name("AntiWallGuard.cs")),
+                str(entry.with_name("AntiWallListeners.cs"))], check=True)
 guard_hash = hashlib.sha256(guard_exe.read_bytes()).hexdigest()
 (guard_build / "antigravity_guard_digest.py").write_text(f"EXPECTED_SHA256 = {guard_hash!r}\n", encoding="ascii")
 datas.append((str(guard_exe), "."))

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -11,12 +13,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 
 // Built for x64 .NET Framework. All network policy is scoped to one client AND one
-// Windows user. Only the small set/remove operation runs with administrator rights.
+// Windows user. The optional lock maintains loopback exceptions in a dynamic session.
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 internal static class AntiWallGuard
 {
     const string Dll = "fwpuclnt.dll";
     const string Header = "Anti.Wall/1\n";
+    const string LockedHeader = "Anti.Wall/2-locked\n";
 #if GUARD_SMOKE
     const string Namespace = "Anti.Wall-WFP-test-31235dd1/";
 #else
@@ -27,11 +30,17 @@ internal static class AntiWallGuard
     static readonly Guid App = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
     static readonly Guid User = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
     static readonly Guid Remote = new Guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045");
+    static readonly Guid Port = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b");
+    static readonly Guid Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
     static readonly Guid V4 = new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82");
     static readonly Guid V6 = new Guid("4a72393b-319f-44bc-84c3-ba54dcb3b6b4");
-    const int Slots = 5;
+    const uint Permit=0x1002;
 
     [StructLayout(LayoutKind.Sequential)] struct Display { public IntPtr Name, Description; }
+    [StructLayout(LayoutKind.Sequential)] struct Session {
+        public Guid Key; public Display Display; public uint Flags, Timeout, Pid;
+        public IntPtr Sid, Username; public int Kernel;
+    }
     [StructLayout(LayoutKind.Sequential)] struct Blob { public uint Size; public IntPtr Data; }
     [StructLayout(LayoutKind.Sequential)] struct Provider {
         public Guid Key; public Display Display; public uint Flags; public Blob Data; public IntPtr Service;
@@ -145,6 +154,9 @@ internal static class AntiWallGuard
         readonly string id, label, sid;
         Guid provider, sublayer;
         readonly byte[] userDescriptor;
+        internal bool Locked;
+        int Slots { get { return Locked ? 2 : 5; } }
+        Guid Layer(int slot) { return slot >= (Locked ? 1 : 2) ? V6 : V4; }
         static readonly UTF8Encoding StrictUtf8=new UTF8Encoding(false,true);
         public Group(IntPtr e, string client, string owner) {
             engine=e; sid=owner; id=owner+"/"+client; label="Anti.Wall / "+client+" / "+sid;
@@ -163,8 +175,9 @@ internal static class AntiWallGuard
                 if (Marshal.PtrToStringUni(item.Display.Name)!=label || (item.Flags & Persistent)==0)
                     throw new InvalidDataException("unrecognized policy owner");
                 string text=StrictUtf8.GetString(Data(item.Data));
-                if (!text.StartsWith(Header,StringComparison.Ordinal)) throw new InvalidDataException("unrecognized manifest");
-                return text.Substring(Header.Length).Split('\n');
+                Locked=text.StartsWith(LockedHeader,StringComparison.Ordinal);
+                if (!Locked && !text.StartsWith(Header,StringComparison.Ordinal)) throw new InvalidDataException("unrecognized manifest");
+                return text.Substring(Locked ? LockedHeader.Length : Header.Length).Split('\n');
             } finally { FwpmFreeMemory0(ref p); }
         }
         static IntPtr GetId(string path) { IntPtr p; Ok(FwpmGetAppIdFromFileName0(path,out p),"image id"); return p; }
@@ -184,12 +197,19 @@ internal static class AntiWallGuard
             }
             return condition;
         }
-        Condition[] Conditions(int slot,IntPtr appId,Arena a) {
-            return new[] {
+        Condition[] Conditions(int slot,IntPtr appId,Arena a, int port=0) {
+            var rules=new List<Condition> {
                 new Condition{Field=App,Value=new Value{Type=12,Data=appId}},
-                new Condition{Field=User,Value=new Value{Type=14,Data=a.Struct(a.Blob(userDescriptor))}},
-                RemoteCondition(slot,a)
+                new Condition{Field=User,Value=new Value{Type=14,Data=a.Struct(a.Blob(userDescriptor))}}
             };
+            if(!Locked) rules.Add(RemoteCondition(slot,a));
+            else if(port>0) {
+                rules.Add(new Condition{Field=Remote,Value=slot==0 ? new Value{Type=3,Data=new IntPtr(0x7f000001)} :
+                    Address6(slot==1 ? "::1" : "::ffff:127.0.0.1",a)});
+                rules.Add(new Condition{Field=Protocol,Value=new Value{Type=1,Data=new IntPtr(6)}});
+                rules.Add(new Condition{Field=Port,Value=new Value{Type=2,Data=new IntPtr(port)}});
+            }
+            return rules.ToArray();
         }
         static bool SameValue(Value left,Value right) {
             if(left.Type!=right.Type) return false;
@@ -208,12 +228,13 @@ internal static class AntiWallGuard
         }
         bool Matches(Filter filter, int slot,IntPtr appId,Arena a) {
             if (filter.Provider==IntPtr.Zero || Read<Guid>(filter.Provider)!=provider || filter.Sublayer!=sublayer ||
-                filter.Layer!=(slot>=2?V6:V4) || filter.Count!=3 || filter.Action.Type!=Block ||
+                filter.Layer!=Layer(slot) || filter.Count!=(Locked ? 2 : 3) || filter.Action.Type!=Block ||
+                (Locked && (filter.Weight.Type!=4 || filter.Weight.Data==IntPtr.Zero || Marshal.ReadInt64(filter.Weight.Data)!=1)) ||
                 (filter.Flags & (Persistent|DisabledFilter))!=Persistent || filter.Conditions==IntPtr.Zero) return false;
             // BFE may sort the conditions by layer field index.
             foreach(var need in Conditions(slot,appId,a)) {
                 bool found=false;
-                for (int i=0;i<3;i++) {
+                for (int i=0;i<filter.Count;i++) {
                     var actual=Read<Condition>(IntPtr.Add(filter.Conditions,i*Marshal.SizeOf(typeof(Condition))));
                     found=actual.Field==need.Field && actual.Match==need.Match && SameValue(actual.Value,need.Value);
                     if (found) break;
@@ -248,11 +269,24 @@ internal static class AntiWallGuard
             if (result!=0x80320007) Ok(result,"sublayer remove");
             Ok(FwpmProviderDeleteByKey0(engine,ref provider),"provider remove");
         }
+        void Add(IntPtr handle,Guid key,string path,int slot,IntPtr appId,IntPtr rights,int port) {
+            using(var a=new Arena()) {
+                var rules=Conditions(slot,appId,a,port);
+                int size=Marshal.SizeOf(typeof(Condition)); var ptr=a.Alloc(rules.Length*size);
+                for(int i=0;i<rules.Length;i++) Marshal.StructureToPtr(rules[i],IntPtr.Add(ptr,i*size),false);
+                var filter=new Filter{Key=key,Display=new Display{Name=a.Text("Anti.Wall / "+Path.GetFileName(path))},
+                    Flags=port==0 ? Persistent : 0,Provider=a.Struct(provider),Layer=Layer(slot),Sublayer=sublayer,
+                    Count=(uint)rules.Length,Conditions=ptr,Action=new Action{Type=port==0 ? Block : Permit}};
+                // Explicit weights within our own sublayer. Other Windows policies still apply.
+                if(Locked) filter.Weight=new Value{Type=4,Data=a.Struct(port==0 ? 1UL : 2UL)};
+                ulong filterId; Ok(FwpmFilterAdd0(handle,ref filter,rights,out filterId),"filter add "+slot);
+            }
+        }
         public void Install(string[] paths) {
             using(var a=new Arena()) {
                 var display=new Display{Name=a.Text(label)};
                 var prov=new Provider{Key=provider,Display=display,Flags=Persistent,
-                    Data=a.Blob(StrictUtf8.GetBytes(Header+String.Join("\n",paths)))};
+                    Data=a.Blob(StrictUtf8.GetBytes((Locked ? LockedHeader : Header)+String.Join("\n",paths)))};
                 var access=new RawSecurityDescriptor("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;"+sid+")");
                 var rights=new byte[access.BinaryLength]; access.GetBinaryForm(rights,0);
                 IntPtr policyAccess=a.Bytes(rights);
@@ -262,16 +296,97 @@ internal static class AntiWallGuard
                 foreach(var path in paths) {
                     IntPtr appId=GetId(path);
                     try {
-                        for (int slot=0;slot<Slots;slot++) using(var fields=new Arena()) {
-                            var rules=Conditions(slot,appId,fields);
-                            int size=Marshal.SizeOf(typeof(Condition)); var ptr=fields.Alloc(rules.Length*size);
-                            for(int i=0;i<rules.Length;i++) Marshal.StructureToPtr(rules[i],IntPtr.Add(ptr,i*size),false);
-                            var filter=new Filter{Key=FilterKey(path,slot),Display=new Display{Name=fields.Text("Anti.Wall / "+Path.GetFileName(path))},
-                                Flags=Persistent,Provider=layer.Provider,Layer=slot>=2?V6:V4,Sublayer=sublayer,
-                                Count=(uint)rules.Length,Conditions=ptr,Action=new Action{Type=Block}};
-                            ulong filterId; Ok(FwpmFilterAdd0(engine,ref filter,policyAccess,out filterId),"filter add "+slot);
-                        }
+                        for (int slot=0;slot<Slots;slot++) Add(engine,FilterKey(path,slot),path,slot,appId,policyAccess,0);
                     } finally { FwpmFreeMemory0(ref appId); }
+                }
+            }
+        }
+        public void Configure(string[] wanted,bool remove,bool locked) {
+            Ok(FwpmTransactionBegin0(engine,0),"begin");
+            bool committed=false;
+            try {
+                var current=Manifest();
+                if(!remove && current!=null && Locked==locked &&
+                   current.SequenceEqual(wanted,StringComparer.OrdinalIgnoreCase) && Verified(wanted)) return;
+                if(current!=null) Remove(current);
+                if(!remove) {
+                    Locked=locked;
+                    Install(wanted);
+                    if(!Verified(wanted)) throw new InvalidDataException("filter verification");
+                }
+                Ok(FwpmTransactionCommit0(engine),"commit");
+                committed=true;
+            } finally { if(!committed) FwpmTransactionAbort0(engine); }
+        }
+
+        // Persistent rules deny even loopback. Only this second, dynamic WFP
+        // session can temporarily open the checked TCP endpoints in our layer.
+        void Refresh(IntPtr handle, Dictionary<string,IntPtr> images, List<Guid> keys, int[] v4,int[] v6) {
+            Ok(FwpmTransactionBegin0(handle,0),"listener begin");
+            try {
+                for(int i=0;i<keys.Count;i++) {
+                    var key=keys[i];
+                    Ok(FwpmFilterDeleteByKey0(handle,ref key),"listener remove");
+                }
+                keys.Clear();
+                foreach(var image in images) for(int slot=0;slot<3;slot++) {
+                    foreach(int port in slot==1 ? v6 : v4) {
+                        var key=Guid.NewGuid();
+                        Add(handle,key,image.Key,slot,image.Value,IntPtr.Zero,port);
+                        keys.Add(key);
+                    }
+                }
+                Ok(FwpmTransactionCommit0(handle),"listener commit");
+            } catch { FwpmTransactionAbort0(handle); throw; }
+        }
+        public void Monitor(string client,string[] paths,string descriptor) {
+            if(!Regex.IsMatch(descriptor,@"^[1-9]\d{0,9}-[1-9]\d{0,18}-[0-9a-f]{32}\z"))
+                throw new ArgumentException("lock owner");
+            string[] owner=descriptor.Split('-');
+            int reserved=client=="antigravity" ? 17897 : client=="claude" ? 17898 : 17899;
+            using(var parent=Process.GetProcessById(Int32.Parse(owner[0])))
+            using(var self=Process.GetCurrentProcess())
+            using(var map=MemoryMappedFile.OpenExisting(@"Local\AntiWall-"+descriptor,MemoryMappedFileRights.ReadWrite))
+            using(var view=map.CreateViewAccessor(0,32,MemoryMappedFileAccess.ReadWrite))
+            using(var arena=new Arena()) {
+                int session=parent.SessionId;
+                if(session!=self.SessionId || parent.StartTime.ToFileTimeUtc()!=Int64.Parse(owner[1]) ||
+                   parent.HasExited || view.ReadInt32(0)<1) return;
+                var images=new Dictionary<string,IntPtr>();
+                var keys=new List<Guid>();
+                IntPtr handle=IntPtr.Zero;
+                try {
+                    foreach(string path in paths) images.Add(path,GetId(path));
+                    Configure(paths,false,true);
+                    IntPtr info=arena.Struct(new Session{Flags=1,Timeout=3000});
+                    Ok(FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,info,out handle),"listener session");
+                    int[] previous4=new int[0],previous6=new int[0];
+                    int acknowledged=0, fastChecks=0;
+                    do {
+                        int ticket=view.ReadInt32(0);
+                        if(ticket<0) break;
+                        int pid=view.ReadInt32(8); long created=view.ReadInt64(16);
+                        if(ticket==0 || ticket!=view.ReadInt32(0)) continue;
+                        if(fastChecks>0) fastChecks--;
+                        int[] v4,v6;
+                        AntiWallListeners.Find(paths,sid,session,reserved,pid,created,out v4,out v6);
+                        if(!previous4.SequenceEqual(v4) || !previous6.SequenceEqual(v6)) {
+                            Refresh(handle,images,keys,v4,v6);
+                            previous4=v4; previous6=v6;
+                            fastChecks=100;
+                        }
+                        if(ticket!=acknowledged) {
+                            if(!Verified(paths)) throw new InvalidDataException("lock verification");
+                            acknowledged=ticket;
+                            fastChecks=300;
+                        }
+                        view.Write(24,Environment.TickCount);
+                        view.Write(4,pid==0 || v4.Contains(reserved) ? ticket : 0);
+                    } while(!parent.WaitForExit(fastChecks>0 ? 15 : 100));
+                } finally {
+                    if(handle!=IntPtr.Zero) FwpmEngineClose0(handle);
+                    foreach(var image in images.Values) { var ptr=image; FwpmFreeMemory0(ref ptr); }
+                    view.Write(4,0);
                 }
             }
         }
@@ -279,14 +394,14 @@ internal static class AntiWallGuard
 
     public static int Main(string[] args) {
         try {
-            if(args.Length<3 || !new[]{"set","check","remove"}.Contains(args[0]) ||
+            if(args.Length<3 || !new[]{"set","check","remove","lock"}.Contains(args[0]) ||
                 !new[]{"antigravity","claude","codex"}.Contains(args[1]) || !Environment.Is64BitProcess)
                 throw new ArgumentException("operation/client/architecture");
             string op=args[0],client=args[1],sid=args[2];
             using(var identity=WindowsIdentity.GetCurrent())
                 if(identity.User==null || identity.User.Value!=sid) throw new ArgumentException("different Windows user");
-            string[] wanted=args.Skip(3).ToArray();
-            if(op=="set" || wanted.Length>0) wanted=ValidPaths(client,wanted);
+            string[] wanted=args.Skip(op=="lock"?4:3).ToArray();
+            if(op=="set" || op=="lock" || wanted.Length>0) wanted=ValidPaths(client,wanted);
             if(op=="remove" && wanted.Length!=0) throw new ArgumentException("remove takes no image list");
             IntPtr engine; Ok(FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,IntPtr.Zero,out engine),"engine open");
             try {
@@ -297,24 +412,13 @@ internal static class AntiWallGuard
                     var manifest=group.Manifest();
                     if(manifest==null) return 3;
                     if(wanted.Length==0) return 0;
-                    if(!manifest.SequenceEqual(wanted,StringComparer.OrdinalIgnoreCase) || !group.Verified(wanted)) return 3;
+                    if(group.Locked || !manifest.SequenceEqual(wanted,StringComparer.OrdinalIgnoreCase) || !group.Verified(wanted)) return 3;
                     var after=group.Manifest();
-                    return after!=null && manifest.SequenceEqual(after,StringComparer.OrdinalIgnoreCase)?0:3;
+                    return after!=null && !group.Locked && manifest.SequenceEqual(after,StringComparer.OrdinalIgnoreCase)?0:3;
                 }
-                Ok(FwpmTransactionBegin0(engine,0),"begin");
-                bool committed=false;
-                try {
-                    var current=group.Manifest();
-                    bool same=current!=null && current.SequenceEqual(wanted,StringComparer.OrdinalIgnoreCase);
-                    if(op=="set" && same && group.Verified(wanted)) return 0;
-                    if(current!=null) group.Remove(current);
-                    if(op=="set") {
-                        group.Install(wanted);
-                        if(!group.Verified(wanted)) throw new InvalidDataException("filter verification");
-                    }
-                    Ok(FwpmTransactionCommit0(engine),"commit");
-                    committed=true; return 0;
-                } finally { if(!committed) FwpmTransactionAbort0(engine); }
+                if(op=="lock") group.Monitor(client,wanted,args[3]);
+                else group.Configure(wanted,op=="remove",false);
+                return 0;
             } finally { FwpmEngineClose0(engine); }
         } catch(WfpError e) {
             Console.Error.WriteLine(e.Message); return e.Code==5 || e.Code==0x80070005 ? 5:4;

@@ -1,9 +1,10 @@
 """Per-client intent lives beside the EXE. Windows owns the persistent blocking rules."""
 
+import json
 from pathlib import Path
 
 from antigravity_clients import CLIENT_NAMES
-from antigravity_firewall import clear_guard, guard_matches, sync_guard
+from antigravity_firewall import NodeLock, clear_guard, guard_matches, sync_guard
 from antigravity_guard_targets import guard_targets
 from antigravity_settings import atomic_write, configured_app_path
 
@@ -13,22 +14,58 @@ class ClientProtection:
         self.directory = Path(data_dir) / "protection"
         self.journal = journal
         self.status = {}
+        self.locks = {}
+        self.auto = set()
+        for client in CLIENT_NAMES:
+            try:
+                if self.options(client)["reconnect"]:
+                    self.auto.add(client)
+            except (ValueError, OSError):
+                self.status[client] = "配置异常，待校验"
 
     def marker(self, client):
         if client not in CLIENT_NAMES:
             raise ValueError("未知客户端。")
         return self.directory / (client + ".enabled")
 
-    def requested(self, client):
+    def options(self, client):
         try:
-            self.marker(client).stat()
+            raw = self.marker(client).read_bytes().strip()
         except FileNotFoundError:
-            return False
-        return True
+            return dict(guard=False, locked=False, reconnect=False)
+        if raw == b"1":  # Legacy opt-in did not include either new feature.
+            return dict(guard=True, locked=False, reconnect=False)
+        try:
+            data = json.loads(raw)
+            if (isinstance(data, dict) and set(data) == {"guard", "locked", "reconnect"}
+                    and all(type(v) is bool for v in data.values()) and (data["guard"] or not data["locked"])):
+                return data
+        except ValueError:
+            pass
+        raise ValueError("防直连配置损坏，请在防直连窗口重新应用设置。")
+
+    def _save(self, client, guard, locked, reconnect):
+        marker = self.marker(client)
+        if not (guard or reconnect):
+            marker.unlink(missing_ok=True)
+        else:
+            data = dict(guard=guard, locked=locked, reconnect=reconnect)
+            atomic_write(marker, json.dumps(data).encode("ascii"))
+        (self.auto.add if reconnect else self.auto.discard)(client)
+
+    def requested(self, client):
+        return self.options(client)["guard"]
 
     def states(self):
-        return {client: self.status.get(client) or ("已请求，待校验" if self.requested(client) else "本副本未设置")
-                for client in CLIENT_NAMES}
+        states = {}
+        for client in CLIENT_NAMES:
+            try:
+                flags = self.options(client)
+                initial = "待校验" if flags["guard"] else ("仅自动接回" if flags["reconnect"] else "本副本未设置")
+                states[client] = dict(flags, status=self.status.get(client, initial))
+            except (ValueError, OSError):
+                states[client] = dict(guard=False, locked=False, reconnect=False, status="配置异常，请重新应用")
+        return states
 
     def failed(self, client, message, exc):
         self.status[client] = message
@@ -39,35 +76,95 @@ class ClientProtection:
     def enable(self, client):
         # Persist intent first. A failed install or cancelled UAC prompt must never
         # make the next launch silently fall back to an unprotected connection.
-        marker = self.marker(client)
         if not self.requested(client):
-            atomic_write(marker, b"1\n")
+            self._save(client, True, False, client in self.auto)
         return self.ensure(client)
 
-    def ensure(self, client):
-        if not self.requested(client):
+    def configure(self, client, guard, locked, reconnect, process=None):
+        if locked and not guard:
+            raise ValueError("锁定节点需要同时启用防直连。")
+        if not guard:
+            self.disable(client, reconnect)
             return
+        # Record stronger intent before elevation. Never weaken a saved lock
+        # or arm a new automatic restart until the requested policy succeeds.
+        if locked or not self.marker(client).exists():
+            self._save(client, True, locked, reconnect and client in self.auto)
+        self._apply(client, locked, process)
+        self._save(client, True, locked, reconnect)
+        self.journal.event(client, "防直连选项已保存",
+                           detail=f"锁定节点={int(locked)}，自动接回={int(reconnect)}")
+
+    def ensure(self, client, process=None):
+        flags = self.options(client)
+        if flags["guard"]:
+            self._apply(client, flags["locked"], process)
+
+    def _stop(self, client):
+        lock = self.locks.pop(client, None)
+        if lock is not None:
+            lock.close()
+
+    def _apply(self, client, locked, process):
         try:
-            paths = guard_targets(client, configured_app_path(client))
+            paths = tuple(guard_targets(client, configured_app_path(client)))
             if not paths:
                 raise RuntimeError("未识别到可保护的客户端程序。")
-            if not guard_matches(client, paths):
-                sync_guard(client, paths)
+            lock = self.locks.get(client)
+            if locked:
+                if lock is None or lock.paths != paths or not lock.healthy():
+                    self._stop(client)
+                    lock = self.locks[client] = NodeLock(client, paths)
+                lock.bind(process)
+            else:
+                self._stop(client)
+                if not guard_matches(client, paths):
+                    sync_guard(client, paths)
         except Exception as exc:
-            self.failed(client, "防直连校验失败", exc)
+            self._stop(client)
+            self.failed(client, "节点锁未确认，请重试" if locked else "防直连校验失败", exc)
             raise
-        self.status[client] = f"上次校验 {len(paths)} 个程序"
+        self.status[client] = ("节点锁已校验" if process else "已锁定，待开代理") if locked else f"上次校验 {len(paths)} 个程序"
         names = "、".join(sorted({path.name for path in paths}))
-        self.journal.event(client, "防直连规则已校验", detail=f"程序数={len(paths)}；{names}")
+        self.journal.event(client, "节点锁已校验" if locked else "防直连规则已校验", detail=f"程序数={len(paths)}；{names}")
 
-    def disable(self, client):
+    def bind(self, client, process):
+        lock = self.locks.get(client)
+        if lock is not None:
+            try:
+                lock.bind(process)
+                self.status[client] = "节点锁已校验" if process else "已锁定，待开代理"
+            except Exception as exc:
+                self._stop(client)
+                self.failed(client, "节点锁未确认，请重试", exc)
+                raise
+
+    def poll(self, cores, notify):
+        for client, lock in list(self.locks.items()):
+            if client not in cores and lock.bound is not None:
+                try:
+                    self.bind(client, None)
+                    continue
+                except Exception:
+                    pass
+            elif lock.healthy():
+                continue
+            self._stop(client)
+            self.status[client] = "节点锁异常，待校验"
+            notify(client, "节点锁未能确认端口，已停止临时放行。请在防直连窗口重新校验。")
+
+    def close(self):
+        for client in list(self.locks):
+            self._stop(client)
+
+    def disable(self, client, reconnect=False):
         # Removal works even after an update/uninstall or loss of the marker.
-        marker = self.marker(client)
         try:
+            self._stop(client)
             clear_guard(client)
-            marker.unlink(missing_ok=True)
+            self._save(client, False, False, reconnect)
         except Exception as exc:
             self.failed(client, "防直连解除未完成", exc)
             raise
-        self.status[client] = "已解除"
-        self.journal.event(client, "防直连已解除")
+        self.status[client] = "仅自动接回" if reconnect else "已解除"
+        self.journal.event(client, "防直连已解除", detail=f"自动接回={int(reconnect)}")

@@ -1,0 +1,320 @@
+"""Cooperative recovery of an updated desktop client launched by Anti.Wall."""
+
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes as w
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import time
+
+from antigravity_clients import _GUI_NAMES
+from antigravity_connection_watch import _WindowsTables, _bind, _owners, _store_alias
+from antigravity_guard_targets import _standalone_root
+
+
+_SECOND = 10_000_000  # Windows FILETIME ticks
+_UPDATE_WINDOW = 120 * _SECOND
+_CLOSE_WINDOW = 20 * _SECOND
+
+
+def _now():
+    return time.time_ns() // 100 + 116444736000000000
+
+
+def _same_install(client, previous, current):
+    if previous == current:
+        return True
+    # Only the versioned Claude install changes its configured path on update.
+    # For Windows Store apps the alias stays fixed; the backing image can move.
+    if client != "claude":
+        return False
+    local = Path(os.environ["LOCALAPPDATA"])
+    return all(path.is_relative_to(local / "AnthropicClaude")
+               and _standalone_root(client, path, local) for path in (previous, current))
+
+
+def _fingerprint(image):
+    info = image.stat()
+    return image, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _proxy_argument(args, port):
+    return any(arg.lower() in (f"--proxy-server=http://127.0.0.1:{port}",
+                               f"--proxy-server=127.0.0.1:{port}") for arg in args)
+
+
+@dataclass(frozen=True)
+class _Replacement:
+    pid: int
+    born: int
+    window: int
+    proxied: bool
+
+
+@dataclass
+class _Launch:
+    process: object
+    path: Path
+    fingerprint: tuple
+    exited: int = 0
+    closing: _Replacement = None
+    deadline: int = 0
+
+
+@dataclass
+class _Adopted:
+    """Keep the verified replacement's identity through exit, just like Popen."""
+    pid: int
+    _handle: int
+    api: object
+
+    def poll(self):
+        result = self.api.wait(self._handle, 0)
+        if result == 258:  # WAIT_TIMEOUT
+            return None
+        if result == 0:  # WAIT_OBJECT_0
+            return 0
+        raise OSError("Cannot query updated client")
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [("length", w.USHORT), ("capacity", w.USHORT), ("text", w.LPVOID)]
+
+
+class _Windows(_WindowsTables):
+    def __init__(self):
+        super().__init__()
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32")
+        self.query = _bind(ctypes.WinDLL("ntdll"), "NtQueryInformationProcess", w.LONG,
+                           w.HANDLE, w.ULONG, w.LPVOID, w.ULONG, ctypes.POINTER(w.ULONG))
+        self.argv = _bind(ctypes.WinDLL("shell32"), "CommandLineToArgvW", ctypes.POINTER(w.LPWSTR),
+                          w.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+        self.free = _bind(kernel, "LocalFree", w.LPVOID, w.LPVOID)
+        self.wait = _bind(kernel, "WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
+        self.callback = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        self.enumerate = _bind(user, "EnumWindows", w.BOOL, self.callback, w.LPARAM)
+        self.owner = _bind(user, "GetWindowThreadProcessId", w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
+        self.visible = _bind(user, "IsWindowVisible", w.BOOL, w.HWND)
+        self.enabled = _bind(user, "IsWindowEnabled", w.BOOL, w.HWND)
+        self.window = _bind(user, "GetWindow", w.HWND, w.HWND, w.UINT)
+        self.class_name = _bind(user, "GetClassNameW", ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
+        self.post = _bind(user, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+
+    def image(self, handle):
+        length = w.DWORD(32768)
+        name = ctypes.create_unicode_buffer(length.value)
+        if not self.query_path(handle, 0, name, ctypes.byref(length)):
+            raise OSError("Cannot confirm application path")
+        return Path(name.value)
+
+    def exit_time(self, process):
+        values = [w.FILETIME() for _ in range(4)]
+        if not self.times(int(process._handle), *(ctypes.byref(t) for t in values)):
+            raise OSError("Cannot confirm application exit time")
+        return (values[1].dwHighDateTime << 32) | values[1].dwLowDateTime
+
+    def adopt(self, target, path):
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, no write access.
+        with ExitStack() as handles:
+            handle = self.open_process(0x101000, False, target.pid)
+            if not handle:
+                raise OSError("Cannot monitor updated client")
+            handles.callback(self.close, handle)
+            if self.born(handle) != target.born:
+                raise OSError("Updated client changed")
+            tracked = _Launch(_Adopted(target.pid, handle, self), path, _fingerprint(self.image(handle)))
+            handles.pop_all()
+            return tracked
+
+    def arguments(self, handle):
+        # ProcessCommandLineInformation. Only queried for a matched replacement;
+        # never write arguments, file names or user data to the connection log.
+        data = ctypes.create_string_buffer(128 * 1024)
+        size = w.ULONG()
+        if self.query(handle, 60, data, len(data), ctypes.byref(size)) != 0:
+            raise OSError("Process arguments unavailable")
+        value = _UnicodeString.from_buffer(data)
+        start = ctypes.addressof(data)
+        if (not value.length or value.length % 2 or not value.text or
+                not start <= value.text <= start + min(size.value, len(data)) - value.length):
+            raise ValueError("Invalid command line")
+        count = ctypes.c_int()
+        argv = self.argv(ctypes.wstring_at(value.text, value.length // 2), ctypes.byref(count))
+        if not argv:
+            raise OSError("Cannot parse process arguments")
+        try:
+            return argv[1:count.value]
+        finally:
+            self.free(argv)
+
+    def main_window(self, pid):
+        matches = []
+
+        @self.callback
+        def collect(hwnd, _):
+            owner = w.DWORD()
+            self.owner(hwnd, ctypes.byref(owner))
+            if owner.value == pid and self.visible(hwnd) and not self.window(hwnd, 4):  # GW_OWNER
+                matches.append(hwnd)
+            return True
+
+        if not self.enumerate(collect, 0) or len(matches) != 1:
+            return 0
+        hwnd = matches[0]
+        name = ctypes.create_unicode_buffer(128)
+        self.class_name(hwnd, name, len(name))
+        return hwnd if self.enabled(hwnd) and name.value == "Chrome_WidgetWin_1" else 0
+
+    def replacement(self, client, tracked, route):
+        path, port, core_pid = route
+        path = Path(path)
+        family = _store_alias(client, path)
+        rows = self.processes()
+        candidates = []
+        with ExitStack() as handles:
+            for pid, (_, name) in rows.items():
+                if name.lower() not in _GUI_NAMES[client] or pid == tracked.process.pid:
+                    continue
+                handle = self.open_process(0x1000, False, pid)
+                if not handle:
+                    continue
+                handles.callback(self.close, handle)
+                born = self.born(handle)
+                if not born or not tracked.exited <= born <= tracked.exited + _UPDATE_WINDOW:
+                    continue
+                if not self.matches_image(pid, client, path, family):
+                    continue
+                try:
+                    args = self.arguments(handle)
+                except OSError:
+                    if pid not in self.processes():
+                        continue  # Short-lived Chromium sub-process disappeared during the sample.
+                    raise
+                if any(arg == "--type" or arg.startswith("--type=") for arg in args):
+                    continue  # Chromium helper, not a desktop window.
+                if (_fingerprint(self.image(handle)) == tracked.fingerprint
+                        and not {"--updated", "--squirrel-firstrun"}.intersection(args)):
+                    continue  # A normal exit and manual relaunch is not an update.
+                candidates.append((pid, born, _proxy_argument(args, port)))
+            if len(candidates) != 1:
+                return None
+            pid, born, proxied = candidates[0]
+            if not proxied:
+                pids = _owners(rows, {pid: (client, born)}, lambda p: self.pin(p, handles))
+                if pid not in pids:
+                    return None
+                peers = {}
+                self.connections(pids, {core_pid}, peers)
+                proxied = any(remote == port and peer == core_pid
+                              for (_, _, remote), peer in peers.items())
+            return _Replacement(pid, born, self.main_window(pid), proxied)
+
+    def request_close(self, target):
+        with ExitStack() as handles:
+            if self.pin(target.pid, handles) != target.born:
+                return False
+            pid = w.DWORD()
+            self.owner(target.window, ctypes.byref(pid))
+            return pid.value == target.pid and bool(self.post(target.window, 0x0010, 0, 0))  # WM_CLOSE
+
+    def gone(self, target):
+        if target.pid not in self.processes():
+            return True
+        with ExitStack() as handles:
+            born = self.pin(target.pid, handles)
+            return bool(born and born != target.born)
+
+
+class AutoReconnect:
+    """Called by the proxy worker. No waits or process termination in the polling loop."""
+
+    def __init__(self):
+        self._api = None
+        self._tracked = {}
+        self._last_close = {}
+
+    def forget(self, client):
+        tracked = self._tracked.pop(client, None)
+        if tracked and isinstance(tracked.process, _Adopted):
+            self._api.close(tracked.process._handle)
+
+    def track(self, client, process, path):
+        if client not in _GUI_NAMES or not process or not path:
+            return
+        if client in self._tracked and self._tracked[client].process is process:
+            return
+        self.forget(client)
+        try:
+            if self._api is None:
+                self._api = _Windows()
+            signature = _fingerprint(self._api.image(int(process._handle)))
+        except (AttributeError, OSError, ValueError):
+            return  # Unverifiable launch. Never affect a successful manual start.
+        self._tracked[client] = _Launch(process, Path(path), signature)
+
+    def poll(self, active, prepare, launch, notify):
+        for client, tracked in list(self._tracked.items()):
+            route = active.get(client)
+            try:
+                if not route or (route[0] and not _same_install(client, tracked.path, Path(route[0]))):
+                    self.forget(client)
+                elif tracked.process.poll() is not None:
+                    self._recover(client, tracked, route, prepare, launch, notify)
+            except Exception as exc:
+                self.forget(client)
+                notify(client, f"自动接回失败（{type(exc).__name__}），请检查防护并手动启动。")
+
+    def _recover(self, client, tracked, route, prepare, launch, notify):
+        api = self._api
+        now = _now()
+        if tracked.closing:
+            if now > tracked.deadline:
+                self.forget(client)
+                notify(client, "未及时确认更新进程退出，请检查托盘或保存提示后手动启动。")
+            elif route[0] and api.gone(tracked.closing):
+                self.forget(client)  # launch() registers the new process on success.
+                prepare(client)
+                launch(client)
+                notify(client, "已通过专用代理重新启动更新后的客户端。")
+            return
+        if not tracked.exited:
+            tracked.exited = api.exit_time(tracked.process)
+        if not tracked.exited <= now <= tracked.exited + _UPDATE_WINDOW:
+            self.forget(client)
+            return
+        if not route[0]:
+            return  # Installer may temporarily remove the executable or alias.
+        target = api.replacement(client, tracked, route)
+        if not target:
+            return
+        if target.proxied:
+            prepare(client)
+            self.forget(client)
+            self._tracked[client] = api.adopt(target, Path(route[0]))
+            notify(client, "更新后的客户端已带专用代理参数或已连接专用端口，无需重启。")
+            return
+        if now - self._last_close.get(client, -_UPDATE_WINDOW) < _UPDATE_WINDOW:
+            self.forget(client)
+            notify(client, "短时间内再次检测到更新重启，已停止自动接回，请手动检查。")
+            return
+        if now > target.born + _CLOSE_WINDOW:
+            self.forget(client)
+            notify(client, "无法确认单一可关闭的更新窗口，请保存工作并完全退出后手动启动。")
+            return
+        if not target.window:
+            return
+        prepare(client)
+        # Protection setup can take time. Verify the identical new instance,
+        # its routing and its window again immediately before asking it to exit.
+        if api.replacement(client, tracked, route) != target or _now() > target.born + _CLOSE_WINDOW:
+            return
+        if not api.request_close(target):
+            self.forget(client)
+            notify(client, "更新窗口未接受关闭请求，请完全退出后手动启动。")
+            return
+        tracked.closing = target
+        self._last_close[client] = _now()
+        tracked.deadline = self._last_close[client] + _CLOSE_WINDOW
+        notify(client, "更新进程缺少专用代理，已请求正常关闭，等待退出后自动接回。")

@@ -20,6 +20,7 @@ from antigravity_connection_watch import ConnectionWatch
 from antigravity_firewall import close_guard_checks, warm_guard_checks
 from antigravity_guard import ClientProtection
 from antigravity_log_view import LogView
+from antigravity_reconnect import AutoReconnect
 from antigravity_route_log import LOG_FILENAME, RouteJournal
 from antigravity_routes import CLIENT_PORTS, ClientRoutes, groups_for_node
 from antigravity_subscription_dialog import SubscriptionDialog
@@ -121,6 +122,7 @@ def serve(commands, events):
     app_names = dict(CLIENT_NAMES)
     reported_routes = ({}, set())
     protection = ClientProtection(store.data_dir, journal)
+    reconnect = AutoReconnect()
     reported_log_error = ""
     journal.event(None, "Anti.Wall 启动")
     stopping = Event()
@@ -133,13 +135,57 @@ def serve(commands, events):
         journal.set_app_names(dict(app_names))
         return {client: dict(app) for client, app in apps.items()}
 
+    def notify(client, message):
+        journal.event(client, message, port=routes.ports[client], choice=routes.choice(client))
+        events.put(("reconnect_notice", f"{app_names[client]} · {message}"))
+
+    def track_update(client):
+        core = routes.cores.get(client)
+        if client not in protection.auto or core is None:
+            reconnect.forget(client)
+        elif core.app and core.app.poll() is None:
+            reconnect.track(client, core.app, routes.app_path(client))
+
+    def launch(client):
+        routes.launch(client)
+        process = routes.cores[client].app
+        watch.track(client, process)
+        watch_paths.pop(client, None)
+        track_update(client)
+        return process
+
+    def prepare_reconnect(client):
+        # Called both before WM_CLOSE and again after the new instance exits.
+        # A settings change, a stopped listener or a different selection must
+        # never cause launching through a different route.
+        core = routes.cores[client]
+        choice = routes.choice(client)
+        if client not in protection.auto or not choice or core.process.poll() is not None:
+            raise RuntimeError("专用代理未启用。")
+        protection.ensure(client, core.process)
+        if (core.port != routes.ports[client] or not core._owns_listener() or core.selected() != choice):
+            raise RuntimeError("专用端口或所选节点不一致。")
+
+    def poll_updates():
+        active = {}
+        for client in protection.auto.intersection(routes.cores):
+            process = routes.cores[client].process
+            if not process or process.poll() is not None:
+                continue
+            try:
+                path = routes.app_path(client)
+            except (ValueError, OSError):
+                path = None  # An installer may be between files.
+            active[client] = path, routes.ports[client], process.pid
+        reconnect.poll(active, prepare_reconnect, launch, notify)
+
     try:
         # Optional warm-up overlaps the catalog preview. A read error here is
         # handled by the mandatory guard check when the user enables a client.
         try:
             if any(protection.requested(client) for client in CLIENT_NAMES):
                 warm_guard_checks()
-        except OSError:
+        except (OSError, ValueError):
             pass
         try:
             routes.load(legacy=read_choice())
@@ -158,6 +204,9 @@ def serve(commands, events):
                     journal.event(client, "无法读取客户端路径", detail="请检查设置中的客户端安装路径。")
             core_pids = {client: core.process.pid for client, core in routes.cores.items() if core.process}
             watch.poll(journal, routes.ports, active_paths=watch_paths, core_pids=core_pids)
+            protection.poll(routes.cores, notify)
+            if commands.empty():
+                poll_updates()
             observed = (dict(watch.other_proxies), frozenset(watch.connected))
             if observed != reported_routes:
                 reported_routes = observed
@@ -196,11 +245,17 @@ def serve(commands, events):
                     watch_paths.clear()
                     apps = app_snapshot()
                     events.put(("apps_changed", apps, routes.states(), selected, notice))
-                elif command in ("protection", "guard_on", "guard_off"):
+                elif command in ("protection", "protection_set", "guard_on", "guard_off"):
                     if command == "guard_on":
                         protection.enable(data)
                     elif command == "guard_off":
                         protection.disable(data)
+                        reconnect.forget(data)
+                    elif command == "protection_set":
+                        client, guard, locked, auto = data
+                        core = routes.cores.get(client)
+                        protection.configure(client, guard, locked, auto, core.process if core else None)
+                        track_update(client)
                     events.put(("protection", protection.states(), "", command))
                 elif command == "save":
                     proposed, refresh_ids, download_via = data
@@ -220,10 +275,17 @@ def serve(commands, events):
                         if command == "enable":
                             started = perf_counter()
                             if client in CLIENT_NAMES:
-                                protection.ensure(client)
+                                core = routes.cores.get(client)
+                                protection.ensure(client, core.process if core else None)
                             guard_done = perf_counter()
                         routes.select(client, choice, enable=command == "enable")
                         if command == "enable":
+                            if client in protection.locks:
+                                try:
+                                    protection.bind(client, routes.cores[client].process)
+                                except Exception:
+                                    routes.disable(client)
+                                    raise
                             ready = perf_counter()
                             detail = (f"开启耗时={(ready-started)*1000:.0f} ms，"
                                       f"防直连检查={(guard_done-started)*1000:.0f} ms，"
@@ -234,17 +296,19 @@ def serve(commands, events):
                         action = "代理开启" if command == "enable" else "应用节点"
                     elif command == "disable":
                         client = data
-                        routes.disable(client)
+                        reconnect.forget(client)
+                        try:
+                            protection.bind(client, None)
+                        finally:
+                            routes.disable(client)
                         action = "代理关闭"
                         notice = "代理端口已关闭。经此端口启动的客户端可在重新开启后继续联网。"
                     elif command == "launch":
                         client = data
                         if client in CLIENT_NAMES:
-                            protection.ensure(client)
-                        routes.launch(client)
-                        process = routes.cores[client].app
-                        watch.track(client, process)
-                        watch_paths.pop(client, None)
+                            core = routes.cores.get(client)
+                            protection.ensure(client, core.process if core else None)
+                        process = launch(client)
                         action = f"启动客户端 PID={process.pid}"
                         notice = "已通过专用代理发起启动。"
                     else:
@@ -254,11 +318,11 @@ def serve(commands, events):
                     events.put(("state", routes.states(), f"{name} · {notice}"))
             except Exception as exc:
                 # Exception text can include subscription URLs or credentials.
-                target = data[0] if command in ("apply", "enable") else data
+                target = data[0] if command in ("apply", "enable", "protection_set") else data
                 target = target if isinstance(target, str) and target in routes.ports else None
                 journal.event(target, "操作失败", port=routes.ports.get(target),
                               detail=f"{command} ({type(exc).__name__})")
-                if command in ("guard_on", "guard_off"):
+                if command in ("guard_on", "guard_off", "protection_set"):
                     events.put(("protection", protection.states(), str(exc), command))
                     continue
                 events.put(("state", routes.states(), ""))
@@ -274,6 +338,9 @@ def serve(commands, events):
     finally:
         stopping.set()
         try:
+            for client in CLIENT_NAMES:
+                reconnect.forget(client)
+            protection.close()
             for client in routes.cores:
                 journal.event(client, "工具退出，关闭代理", port=routes.ports[client], choice=routes.choice(client))
             routes.close()
@@ -424,48 +491,102 @@ class PathSettingsDialog(tk.Toplevel):
 
 
 class ProtectionDialog(tk.Toplevel):
+    options = ("guard", "locked", "reconnect")
+
     def __init__(self, owner, submit):
         super().__init__(owner)
         self.title("客户端防直连")
         self.iconbitmap(str(ICON_PATH))
         self.transient(owner)
+        self.submit = submit
+        self.pending = None
+        self.saved = {}
+        self.values = {}
+        self.controls = []
+        self.labels = {}
         frame = ttk.Frame(self, padding=(18, 14))
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="客户端防直连", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
-        ttk.Label(frame, wraplength=500, justify="left", style="Muted.TLabel",
-                  text="此处可为三个预设应用配置防直连。Windows 会拦截所选应用及已识别后台的对外直连。本机端口仍可用，包括其他本地代理。"
-                       "规则对当前 Windows 用户运行的同路径程序生效，退出 Anti.Wall 后仍有效。",
-                  ).grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 10))
-        self.labels = {}
-        self.buttons = []
-        for row, client in enumerate(CLIENT_PORTS, 2):
-            ttk.Label(frame, text=CLIENT_NAMES[client]).grid(row=row, column=0, sticky="w", padx=(0, 12))
-            label = ttk.Label(frame, width=19)
-            label.grid(row=row, column=1, sticky="w")
-            self.labels[client] = label
-            for col, (action, title) in enumerate((("guard_on", "开启 / 校验"), ("guard_off", "解除")), 2):
-                button = ttk.Button(frame, text=title, command=lambda a=action, c=client: self.request(submit, a, c))
-                button.grid(row=row, column=col, padx=(5, 0), pady=3)
-                self.buttons.append(button)
-        self.notice = ttk.Label(frame, wraplength=500, justify="left", style="Muted.TLabel")
-        self.notice.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(10, 4))
-        ttk.Button(frame, text="关闭", command=self.destroy).grid(row=6, column=3, sticky="e")
+        ttk.Label(frame, text="客户端防直连", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(frame, text="逐行保存。取消勾选后再应用，即可解除对应设置。", style="Muted.TLabel").grid(
+            row=0, column=1, sticky="e")
+        table = ttk.Frame(frame, style="Panel.TFrame")
+        table.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 14))
+        for col, title in enumerate(("应用", "防直连", "锁定节点", "自动接回", "状态", "操作")):
+            ttk.Label(table, text=title, anchor="w" if col in (0, 4) else "center",
+                      background="#eff7ff", foreground="#346391", padding=(10, 6)).grid(
+                row=0, column=col, sticky="ew")
+        for row, client in enumerate(CLIENT_PORTS, 1):
+            ttk.Label(table, text=CLIENT_NAMES[client]).grid(row=row, column=0, sticky="w", padx=10)
+            self.values[client] = {}
+            for col, key in enumerate(self.options, 1):
+                self.values[client][key] = tk.BooleanVar(self)
+                check = ttk.Checkbutton(table, variable=self.values[client][key], padding=(12, 7),
+                                        command=lambda c=client, k=key: self.changed(c, k))
+                check.grid(row=row, column=col)
+                self.controls.append(check)
+            self.labels[client] = ttk.Label(table, width=20, wraplength=160, style="Muted.TLabel")
+            self.labels[client].grid(row=row, column=4, sticky="w", padx=10)
+            apply = ttk.Button(table, text="应用 / 校验", style="Primary.TButton",
+                               command=lambda c=client: self.request(c))
+            apply.grid(row=row, column=5, padx=8, pady=5)
+            self.controls.append(apply)
+        table.update_idletasks()
+        hints = ttk.Frame(frame)
+        hints.grid(row=2, column=0, columnspan=2, sticky="ew")
+        for row, (name, help_text) in enumerate((
+            ("防直连", "阻止受保护程序直连外网。退出 Anti.Wall 后，Windows 规则仍然生效。"),
+            ("锁定节点", "需管理员授权。仅放行专用代理和已识别的本机通信。退出工具后仍拦截，需取消勾选并应用才能解除。"),
+            ("自动接回", "仅用于从 Anti.Wall 启动的会话。若更新重启后丢失代理，\n"
+                         "会请求正常关闭新窗口并通过专用代理重启。单开此项无法阻止临时走其他网络。"),
+        )):
+            ttk.Label(hints, text=name).grid(row=row, column=0, sticky="nw", padx=(0, 14), pady=3)
+            ttk.Label(hints, text=help_text, wraplength=table.winfo_reqwidth() - 105,
+                      justify="left", style="Muted.TLabel").grid(row=row, column=1, sticky="w", pady=3)
+        footer = ttk.Frame(frame)
+        footer.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.notice = ttk.Label(footer, wraplength=table.winfo_reqwidth() - 145, justify="left")
+        self.notice.pack(side="left")
+        ttk.Button(footer, text="关闭", command=self.destroy).pack(side="right")
         self.resizable(False, False)
         self.bind("<Escape>", lambda event: self.destroy())
+        self.tk.call("tk::PlaceWindow", self._w, "widget", owner._w)
         self.grab_set()
 
-    def render(self, states, error=""):
-        for client, status in states.items():
-            self.labels[client].configure(text=status)
-        self.notice.configure(text=error or "首次开启后，从 Anti.Wall 重新启动客户端。更新安装路径或版本后，再点「开启 / 校验」。外部终端或插件自行启动的其他程序单独联网。")
-        for button in self.buttons:
-            button.configure(state="normal")
+    def dirty(self, client):
+        return client in self.saved and any(
+            self.values[client][key].get() != self.saved[client][key] for key in self.options)
 
-    def request(self, submit, action, client):
-        for button in self.buttons:
-            button.configure(state="disabled")
-        self.notice.configure(text="正在处理 Windows 网络过滤规则，如系统提示，请确认管理员授权。")
-        submit(action, client, "正在处理防直连设置…")
+    def show_status(self, client):
+        self.labels[client].configure(text="待应用" if self.dirty(client) else self.saved[client]["status"])
+
+    def changed(self, client, key):
+        values = self.values[client]
+        if key == "locked" and values["locked"].get():
+            values["guard"].set(True)
+        elif key == "guard" and not values["guard"].get():
+            values["locked"].set(False)
+        self.show_status(client)
+
+    def render(self, states, error=""):
+        for client, state in states.items():
+            # A per-row save also returns the other clients' persisted settings.
+            if client == self.pending or not self.dirty(client):
+                for key in self.options:
+                    self.values[client][key].set(state[key])
+            self.saved[client] = state.copy()
+            self.show_status(client)
+        self.pending = None
+        self.notice.configure(text=error, foreground="#b63227")
+        for control in self.controls:
+            control.state(["!disabled"])
+
+    def request(self, client):
+        self.pending = client
+        for control in self.controls:
+            control.state(["disabled"])
+        self.notice.configure(text=f"正在应用 {CLIENT_NAMES[client]} 的设置…", foreground="#346391")
+        choices = tuple(self.values[client][key].get() for key in self.options)
+        self.submit("protection_set", (client, *choices), "正在处理防直连设置…")
 
 
 class Picker:
@@ -890,6 +1011,9 @@ class Picker:
 
     def handle(self, event):
         kind = event[0]
+        if kind == "reconnect_notice":
+            self.status.set(event[1])
+            return
         if kind == "observed_routes":
             self.observed_proxies, self.connected = event[1:]
             previous = self.route_notice
@@ -934,8 +1058,8 @@ class Picker:
             if not self.hidden_to_tray:
                 if event[3] == "protection" and not (isinstance(self.dialog, ProtectionDialog) and self.dialog.winfo_exists()):
                     self.dialog = ProtectionDialog(self.root, self.send)
-                if isinstance(self.dialog, ProtectionDialog) and self.dialog.winfo_exists():
-                    self.dialog.render(event[1], event[2])
+            if isinstance(self.dialog, ProtectionDialog) and self.dialog.winfo_exists():
+                self.dialog.render(event[1], event[2])
             self.status.set(event[2] or "防直连设置已读取，可在连接日志中查看校验记录。")
         elif kind == "startup_error":
             self.apps, self.states = event[1:3]

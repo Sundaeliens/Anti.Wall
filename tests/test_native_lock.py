@@ -1,0 +1,182 @@
+"""Inspect the compiled guard without opening a WFP engine or asking for elevation."""
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Compile our own entry point alongside the production sources. All filter
+# conditions are inspected in memory, before the native installation step.
+PROBE = r"""
+using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+
+class Probe {
+    const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+    const string Sid = "S-1-5-21-101-202-303-1001";
+    const string V4 = "c38d57d1-05a7-4c33-904f-7fbceee60e82", V6 = "4a72393b-319f-44bc-84c3-ba54dcb3b6b4";
+    const string App = "d78e1e87-8644-4ea5-9437-d809ecefc971", User = "af043a0a-b34d-4f86-979c-c90371af6e66";
+    const string Remote = "b235ae9a-1d64-49b8-a44c-5ff3d9095045", Protocol = "3971ef2b-623e-4f9a-8cb1-6e79b806b9a7";
+    const string Port = "c35a604d-d22b-4e1a-91b4-68f674ee674b";
+
+    static void Require(bool ok, string label) { if (!ok) throw new Exception(label); }
+    static Type Nested(string name) { return typeof(AntiWallGuard).GetNestedType(name, BindingFlags.NonPublic); }
+    static object Field(object obj, string name) { return obj.GetType().GetField(name).GetValue(obj); }
+    static IntPtr Value(object value, uint type) {
+        Require((uint)Field(value, "Type") == type, "wrong FWP value type");
+        return (IntPtr)Field(value, "Data");
+    }
+    static IntPtr Condition(Array rules, string guid, uint match, uint type) {
+        object rule = rules.Cast<object>().Single(r => (Guid)Field(r, "Field") == new Guid(guid));
+        Require((uint)Field(rule, "Match") == match, "wrong comparison for " + guid);
+        return Value(Field(rule, "Value"), type);
+    }
+    static void Check6(IntPtr address, string expected) {
+        var bytes = new byte[16];
+        Marshal.Copy(address, bytes, 0, 16);
+        Require(new IPAddress(bytes).Equals(IPAddress.Parse(expected)), "expected " + expected);
+    }
+    static void CheckLegacy(Array rules, int slot) {
+        switch (slot) {
+            case 0: Require(Condition(rules, Remote, 2, 3).ToInt64() == 0x7f000000, "below 127/8"); break;
+            case 1: Require(Condition(rules, Remote, 1, 3).ToInt64() == 0x7fffffff, "above 127/8"); break;
+            case 2: Check6(Condition(rules, Remote, 0, 11), "::"); break;
+            case 3:
+                var range = Marshal.PtrToStructure(Condition(rules, Remote, 5, 258), Nested("Range"));
+                Check6(Value(Field(range, "Low"), 11), "::2");
+                Check6(Value(Field(range, "High"), 11), "::ffff:126.255.255.255");
+                break;
+            case 4: Check6(Condition(rules, Remote, 1, 11), "::ffff:127.255.255.255"); break;
+        }
+    }
+    static void CheckRules(bool locked, int port) {
+        Type group = Nested("Group");
+        object target = Activator.CreateInstance(group, IntPtr.Zero, "antigravity", Sid);
+        group.GetField("Locked", Hidden).SetValue(target, locked);
+        int slots = (int)group.GetProperty("Slots", Hidden).GetValue(target, null);
+        Require(slots == (locked ? 2 : 5), "unexpected static policy count");
+        IntPtr image = new IntPtr(12345);
+        using (var arena = (IDisposable)Activator.CreateInstance(Nested("Arena"), true)) {
+            for (int slot = 0; slot < (port == 0 ? slots : 3); slot++) {
+                Guid layer = (Guid)group.GetMethod("Layer", Hidden).Invoke(target, new object[]{slot});
+                Require(layer == new Guid(slot < (locked ? 1 : 2) ? V4 : V6), "wrong connect layer");
+                var rules = (Array)group.GetMethod("Conditions", Hidden).Invoke(target, new object[]{slot,image,arena,port});
+                Require(rules.Length == (!locked ? 3 : port == 0 ? 2 : 5), "unexpected restriction or missing condition");
+                Require(Condition(rules, App, 0, 12) == image, "wrong application");
+                var blob = Marshal.PtrToStructure(Condition(rules, User, 0, 14), Nested("Blob"));
+                byte[] bytes = new byte[(uint)Field(blob, "Size")];
+                Marshal.Copy((IntPtr)Field(blob, "Data"), bytes, 0, bytes.Length);
+                var acl = new RawSecurityDescriptor(bytes, 0).DiscretionaryAcl;
+                var ace = (CommonAce)acl[0];
+                Require(acl.Count == 1 && ace.SecurityIdentifier.Value == Sid &&
+                        ace.AceQualifier == AceQualifier.AccessAllowed && ace.AccessMask == 1, "wrong user");
+                if (!locked) CheckLegacy(rules, slot);
+                if (port == 0) continue;
+                Require(Condition(rules, Protocol, 0, 1).ToInt64() == 6, "not TCP");
+                Require(Condition(rules, Port, 0, 2).ToInt64() == port, "wrong destination port");
+                if (slot == 0) Require(Condition(rules, Remote, 0, 3).ToInt64() == 0x7f000001, "not 127.0.0.1");
+                else Check6(Condition(rules, Remote, 0, 11), slot == 1 ? "::1" : "::ffff:127.0.0.1");
+            }
+        }
+    }
+
+    static void CheckListeners(bool core, int occupied) {
+        var proc = Process.GetCurrentProcess();
+        string sid = WindowsIdentity.GetCurrent().User.Value;
+        long start = proc.StartTime.ToUniversalTime().ToFileTimeUtc();
+        var app = new[]{proc.MainModule.FileName.ToUpperInvariant()};
+        var self = new TcpListener(IPAddress.Loopback, 0);
+        var overlap = new TcpListener(IPAddress.Loopback, occupied);
+        var six = Socket.OSSupportsIPv6 ? new TcpListener(IPAddress.IPv6Loopback, 0) : null;
+        try {
+            self.Start();
+            int port = ((IPEndPoint)self.LocalEndpoint).Port;
+            overlap.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            overlap.Start();
+            if (six != null) six.Start();
+            int other = six == null ? 0 : ((IPEndPoint)six.LocalEndpoint).Port;
+            int[] v4, v6;
+            AntiWallListeners.Find(app, sid, proc.SessionId, core ? port : 0, proc.Id, start, out v4, out v6);
+            Require(v4.SequenceEqual(new[]{port}), "foreign, shared, or missing v4 listener");
+            Require(v6.SequenceEqual(core || six == null ? new int[0] : new[]{other}), "wrong v6 listener");
+            AntiWallListeners.Find(app, sid, proc.SessionId, port, proc.Id, core ? start + 1 : start, out v4, out v6);
+            Require(v4.Length == 0, "reserved port accepted without exact core identity");
+            AntiWallListeners.Find(core ? app : new string[0], sid, proc.SessionId, core ? port : 0,
+                                   core ? proc.Id + 1 : proc.Id, start, out v4, out v6);
+            Require(v4.Length + v6.Length == 0, "wrong executable or core PID");
+            AntiWallListeners.Find(app, "S-1-5-7", proc.SessionId, core ? port : 0, proc.Id, start, out v4, out v6);
+            Require(v4.Length + v6.Length == 0, "foreign user");
+            AntiWallListeners.Find(app, sid, proc.SessionId + 1, core ? port : 0, proc.Id, start, out v4, out v6);
+            Require(v4.Length + v6.Length == 0, "foreign session");
+            self.Stop();
+            AntiWallListeners.Find(app, sid, proc.SessionId, core ? port : 0, proc.Id, start, out v4, out v6);
+            Require(v4.Length == 0, "stale listener");
+        } finally {
+            self.Stop(); overlap.Stop();
+            if (six != null) six.Stop();
+        }
+    }
+    static int Main(string[] args) {
+        try {
+            if (args[0] == "rules") CheckRules(bool.Parse(args[1]), int.Parse(args[2]));
+            else CheckListeners(args[0] == "core", int.Parse(args[1]));
+            return 0;
+        } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+}
+"""
+
+
+@unittest.skipUnless(os.name == "nt", "Windows x64 and .NET Framework required")
+class NativeLockTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        if not compiler.is_file():
+            raise unittest.SkipTest("x64 .NET Framework compiler not available")
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        (folder / "Probe.cs").write_text(PROBE, encoding="utf-8")
+        cls.client = folder / "Probe.exe"
+        cls.core = folder / "AntiWall.Core.exe"
+        subprocess.run([compiler, "/nologo", "/platform:x64", "/target:exe", "/main:Probe",
+                        "/out:Probe.exe", ROOT / "AntiWallGuard.cs", ROOT / "AntiWallListeners.cs", "Probe.cs"],
+                       check=True, cwd=folder, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        shutil.copyfile(cls.client, cls.core)
+
+    def probe(self, image, *args):
+        subprocess.run([image, *args], cwd=image.parent, check=True, timeout=15,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def test_static_lock_covers_all_destinations_for_app_and_user(self):
+        self.probe(self.client, "rules", "true", "0")
+
+    def test_temporary_exceptions_are_exact_loopback_tcp_endpoints(self):
+        self.probe(self.client, "rules", "true", "52739")
+
+    def test_ordinary_mode_preserves_loopback_exclusions(self):
+        self.probe(self.client, "rules", "false", "0")
+
+    def test_listener_identity_and_shared_port_conflicts(self):
+        # The parent owns one loopback socket. The fixture shares that port
+        # using SO_REUSEADDR and must not consider it a private IPC channel.
+        with socket.socket() as parent:
+            parent.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            parent.bind(("127.0.0.1", 0))
+            parent.listen()
+            for mode, image in (("client", self.client), ("core", self.core)):
+                with self.subTest(mode=mode):
+                    self.probe(image, mode, str(parent.getsockname()[1]))

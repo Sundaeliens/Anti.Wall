@@ -6,13 +6,18 @@ import ctypes
 import functools
 import gzip
 import json
+import mmap
 import ntpath
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
+import secrets
+import struct
 import subprocess
 import sys
 import threading
+import time
 
 
 class GuardError(RuntimeError):
@@ -52,7 +57,7 @@ def _helper():
 
 
 def _arguments(operation, client, sid, paths):
-    if operation not in ("check", "set", "remove") or client not in ("antigravity", "claude", "codex"):
+    if operation not in ("check", "set", "remove", "lock") or client not in ("antigravity", "claude", "codex"):
         raise ValueError("无效的防直连操作或客户端。")
     if not re.fullmatch(r"S-1-\d+(?:-\d+)+", sid):
         raise ValueError("无效的 Windows 用户标识。")
@@ -64,7 +69,7 @@ def _arguments(operation, client, sid, paths):
                 or any(char in path[2:] for char in '\0\n\r"*?:<>|') or ".." in original.replace("/", "\\").split("\\")):
             raise ValueError("防直连规则需要本机可执行文件的完整路径。")
         targets.setdefault(path.lower(), path)
-    if (operation == "set" and not targets) or (operation == "remove" and targets):
+    if (operation in ("set", "lock") and not targets) or (operation == "remove" and targets):
         raise ValueError("防直连操作的程序路径无效。")
     return [operation, client, sid, *targets.values()]
 
@@ -231,9 +236,13 @@ def warm_guard_checks():
         pass
 
 
-def _run(operation, client, paths=(), *, elevate=False):
+def _run(operation, client, paths=(), *, elevate=False, channel=None):
     image, digest = _helper()
     argv = _arguments(operation, client, _user_sid(), paths)
+    if operation == "lock":
+        if not channel or not re.fullmatch(r"[1-9][0-9]{0,9}-[1-9][0-9]{0,18}-[a-f0-9]{32}", channel):
+            raise ValueError("无效的节点锁会话。")
+        argv.insert(3, channel)
     if not elevate:
         if operation != "check":
             raise ValueError("修改防直连规则必须通过独立的管理员授权。")
@@ -289,3 +298,78 @@ def clear_guard(client):
     if code not in (0, 5):
         _require_ok(code)
     _require_ok(_run("remove", client, elevate=True))
+
+
+class NodeLock:
+    """One authenticated helper per enabled lock. Never send a configurable port.
+
+    The 32-byte local mapping holds request/ack, core PID, its FILETIME and
+    helper heartbeat. The helper independently checks the client, SID, session,
+    port and listener ownership. Its dynamic rules end with the owning process.
+    """
+
+    def __init__(self, client, paths):
+        from antigravity_connection_watch import _WindowsTables
+        self.api = _WindowsTables()
+        born = self.api.born(-1)  # GetCurrentProcess pseudo-handle
+        if not born:
+            raise RuntimeError("无法确认 Anti.Wall 进程身份。")
+        self.client, self.paths = client, tuple(paths)
+        self.channel = f"{os.getpid()}-{born}-{secrets.token_hex(16)}"
+        self.shared = mmap.mmap(-1, 32, tagname="Local\\AntiWall-" + self.channel)
+        self.error = None
+        self.ticket = 0
+        self.bound = None
+        self.worker = threading.Thread(target=self._run, name="lock-" + client, daemon=True)
+
+    def _run(self):
+        try:
+            _require_ok(_run("lock", self.client, self.paths, elevate=True, channel=self.channel))
+        except Exception as exc:
+            self.error = exc
+
+    def _int(self, offset):
+        return struct.unpack_from("<I", self.shared, offset)[0]
+
+    def healthy(self):
+        if not self.worker.is_alive() or self._int(4) != self.ticket:
+            return False
+        heartbeat = self._int(24)
+        elapsed = (ctypes.windll.kernel32.GetTickCount() - heartbeat) & 0xffffffff
+        return elapsed < 5000
+
+    def bind(self, process):
+        pid = born = 0
+        if process is not None:
+            pid = process.pid
+            born = self.api.born(int(process._handle))
+            if not born or process.poll() is not None:
+                raise RuntimeError("无法确认专用内核的身份，未放行端口。")
+        first = self.ticket == 0
+        self.ticket += 1
+        struct.pack_into("<i", self.shared, 0, 0)
+        struct.pack_into("<i4xq", self.shared, 8, pid, born)
+        struct.pack_into("<i", self.shared, 0, self.ticket)
+        if first:
+            self.worker.start()
+        deadline = time.monotonic() + (120 if first else 8)
+        while self.worker.is_alive():
+            if self.healthy():
+                self.bound = process
+                return
+            if first and self._int(24):
+                # The elevated helper is running. Don't wait for the full UAC
+                # timeout if the reserved listener belongs to a different PID.
+                deadline = min(deadline, time.monotonic() + 5)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("节点锁未能确认专用端口或授权超时，请重新校验。")
+            self.worker.join(0.025)
+        raise self.error or RuntimeError("节点锁助手已退出，请重新校验。")
+
+    def close(self):
+        if self.shared.closed:
+            return
+        struct.pack_into("<i", self.shared, 0, -1)
+        if self.worker.is_alive():
+            self.worker.join(5)
+        self.shared.close()
