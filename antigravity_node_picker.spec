@@ -30,7 +30,9 @@ subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/opti
                 "/out:" + str(guard_exe), str(entry.with_name("AntiWallGuard.cs")),
                 str(entry.with_name("AntiWallListeners.cs"))], check=True)
 guard_hash = hashlib.sha256(guard_exe.read_bytes()).hexdigest()
-(guard_build / "antigravity_guard_digest.py").write_text(f"EXPECTED_SHA256 = {guard_hash!r}\n", encoding="ascii")
+core_hash = hashlib.sha256((core_source / "mihomo.exe").read_bytes()).hexdigest()
+(guard_build / "antigravity_guard_digest.py").write_text(
+    f"EXPECTED_SHA256 = {guard_hash!r}\nTUN_CORE_SHA256 = {core_hash!r}\n", encoding="ascii")
 datas.append((str(guard_exe), "."))
 
 a = Analysis([str(entry)], pathex=[str(guard_build)], binaries=[], datas=datas, hiddenimports=["antigravity_guard_digest"],

@@ -109,7 +109,8 @@ class RouteJournal:
             for ident, (host, remote_port, chain) in connections.items():
                 if ident in seen:
                     continue
-                fields = [self._app_name(client), "观察到代理连接", f"本机端口=127.0.0.1:{core.port}",
+                source = "虚拟网卡=AntiWallTun" if client == "tun" else f"本机端口=127.0.0.1:{core.port}"
+                fields = [self._app_name(client), "观察到代理连接", source,
                           f"目标={_target(host, remote_port)}", "实际代理链=" + " → ".join(_label(hop) for hop in chain)]
                 if not self._write(fields):
                     break

@@ -1,7 +1,7 @@
 """System routing has its own listener, preference files and Windows ownership."""
 
 from contextlib import ExitStack
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 import json
 import re
 from time import monotonic
@@ -76,10 +76,20 @@ def validate_settings(settings):
     for name in extra:
         if not isinstance(name, str) or "%" in name:
             raise ValueError("内网例外请填写域名或 IP。")
-        try:
-            value = str(ip_address(name.strip()))
-        except ValueError:
-            value = normalize_domain(name.strip().removeprefix("*."))
+        name = name.strip()
+        if "/" in name:
+            try:
+                network = ip_network(name, strict=True)
+                if network.prefixlen == 0:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("请填写正确的网段，例如 10.20.0.0/16。不能将所有地址排除。") from None
+            value = str(network)
+        else:
+            try:
+                value = str(ip_address(name))
+            except ValueError:
+                value = normalize_domain(name.removeprefix("*."))
         if value not in hosts:
             hosts.append(value)
     result["bypass"] = hosts
@@ -88,6 +98,9 @@ def validate_settings(settings):
 
 def _exceptions(settings):
     for host in settings["bypass"]:
+        if "/" in host:
+            # WinINet has no portable CIDR notation. Mihomo handles these.
+            continue
         try:
             ip = ip_address(host)
         except ValueError:
@@ -118,6 +131,7 @@ class SystemProxy:
         self.rules_file = data_dir / "rules.json"
         self.settings = dict(DEFAULT_SETTINGS)
         self.rules, self.core = [], None
+        self.tun = None
         self.autostart = False
         self.error = ""
         self._next_check = 0
@@ -149,18 +163,60 @@ class SystemProxy:
 
     def snapshot(self):
         return dict(self.settings, enabled=self.core is not None, port=SYSTEM_PORT, autostart=self.autostart,
-                    choice=self.choice(self.settings), rules=self.rules, error=self.error)
+                    tun_enabled=self.tun is not None, choice=self.choice(self.settings), rules=self.rules, error=self.error)
 
     def log(self, message):
         self.journal.event("system", message, port=SYSTEM_PORT, choice=self.choice(self.settings))
 
-    def _configure(self, core, settings, rules):
+    def _configure(self, core, settings, rules, *, processes=None):
         states = self.routes.states()
         choices = {key: state["choice"] for key, state in states.items()}
         choices["system"] = self.choice(settings)
         active = [r for r in rules if r["enabled"] and
                   (r["follow_off"] or r["target"] not in states or states[r["target"]]["enabled"])]
-        core.configure(self.routes.profiles, settings, active, choices)
+        if processes is None:
+            core.configure(self.routes.profiles, settings, active, choices)
+        else:
+            core.configure(self.routes.profiles, settings, active, choices, tun_apps=processes)
+
+    def _configure_tun(self, settings, rules):
+        from antigravity_tun_rules import collect_process_paths
+        self._configure(self.tun, settings, rules, processes=collect_process_paths(self.routes))
+
+    def enable_tun(self, choice=None):
+        from antigravity_tun_rules import collect_process_paths
+        from antigravity_tun_session import TunSession
+        if self.error:
+            raise ValueError(self.error)
+        if self.tun:
+            return
+        settings = self._with_choice(choice) if choice else self.settings
+        if settings["mode"] != "direct" and not self.choice(settings):
+            raise ValueError("请先选择系统代理与 TUN 共用的节点。")
+        if self.win.conflict():
+            raise RuntimeError("检测到其他系统代理或 PAC。请先关闭它，避免与 TUN 重复代理。")
+        processes = collect_process_paths(self.routes)
+        with ExitStack() as stack:
+            tun = stack.enter_context(TunSession())
+            if self.win.conflict():
+                raise RuntimeError("等待授权时系统代理发生了变化，已取消开启 TUN。")
+            self._configure(tun, settings, self.rules, processes=processes)
+            if settings != self.settings:
+                if self.core:
+                    self._configure(self.core, settings, self.rules)
+                    stack.callback(self._configure, self.core, self.settings, self.rules)
+                _save(self.settings_file, settings)
+            self.tun, self.settings = tun, settings
+            stack.pop_all()
+        self.journal.event("tun", "已开启 · " + MODES[settings["mode"]], choice=self.choice(settings),
+                           detail=f"进程分流应用数={len(processes)}")
+
+    def disable_tun(self):
+        if self.tun:
+            tun, self.tun = self.tun, None
+            tun.__exit__(None, None, None)
+            self.journal.event("tun", "已关闭虚拟网卡")
+        return "TUN 已关闭，其他代理开关保持不变。"
 
     def enable(self, *, takeover=False, choice=None):
         from antigravity_system_core import SystemCore
@@ -179,6 +235,9 @@ class SystemProxy:
             self.win.enable(SYSTEM_PORT, list(_exceptions(settings)), takeover=takeover)
             stack.callback(self.win.disable)
             if settings != self.settings:
+                if self.tun:
+                    self._configure_tun(settings, self.rules)
+                    stack.callback(self._configure_tun, self.settings, self.rules)
                 _save(self.settings_file, settings)
             self.core, self.settings = core, settings
             stack.pop_all()
@@ -195,29 +254,44 @@ class SystemProxy:
         return info
 
     def poll(self):
-        if self.core is None:
+        if self.core is None and self.tun is None:
             return ""
         if monotonic() < self._next_check:
             return ""
         self._next_check = monotonic() + 2
-        if self.core.process.poll() is not None:
-            return "系统内核意外退出。" + self.disable()
-        if not self.win.owns():
-            return self.disable()
-        return ""
+        updates = []
+        if self.core:
+            if self.core.process.poll() is not None:
+                updates.append("系统内核意外退出。" + self.disable())
+            elif not self.win.owns():
+                updates.append(self.disable())
+        if self.tun:
+            if not self.tun.healthy():
+                updates.append("TUN 助手退出或路由失效。" + self.disable_tun())
+            elif self.win.conflict():
+                updates.append("检测到其他系统代理或 PAC。" + self.disable_tun())
+        return " ".join(updates)
 
     def refresh(self):
+        updates = []
+        if self.tun:
+            try:
+                self._configure_tun(self.settings, self.rules)
+                self.journal.event("tun", "已同步应用进程、节点和规则")
+            except Exception as exc:
+                updates.append(f"TUN 同步失败。{self.disable_tun()} {exc}")
         if self.core:
             try:
                 self._configure(self.core, self.settings, self.rules)
             except Exception as exc:
                 # Never continue silently with an obsolete app mapping.
                 self.log("应用节点同步失败，关闭系统代理")
-                return f"系统规则同步失败。{self.disable()} {exc}"
-            self.log("已同步应用节点和规则")
-            if self.settings["mode"] != "direct" and not self.choice(self.settings):
-                return "原系统节点已失效，默认代理流量已阻断，请重新选择。"
-        return ""
+                updates.append(f"系统规则同步失败。{self.disable()} {exc}")
+            else:
+                self.log("已同步应用节点和规则")
+        if (self.core or self.tun) and self.settings["mode"] != "direct" and not self.choice(self.settings):
+            updates.append("原系统节点已失效，默认代理流量已阻断，请重新选择。")
+        return " ".join(updates)
 
     def _with_choice(self, choice):
         if not choice or choice[1] not in self.routes.catalog.get(choice[0], ()):
@@ -243,9 +317,12 @@ class SystemProxy:
             message = "系统代理模式已设为" + MODES[value] + "。"
         else:
             raise ValueError("未知系统代理操作。")
-        if self.core and settings["mode"] != "direct" and not self.choice(settings) and command == "system_mode":
+        if (self.core or self.tun) and settings["mode"] != "direct" and not self.choice(settings) and command == "system_mode":
             raise ValueError("请先选择系统节点。")
         with ExitStack() as rollback:
+            if self.tun:
+                self._configure_tun(settings, rules)
+                rollback.callback(self._configure_tun, self.settings, self.rules)
             if self.core:
                 self._configure(self.core, settings, rules)
                 rollback.callback(self._configure, self.core, self.settings, self.rules)

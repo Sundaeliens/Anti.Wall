@@ -136,7 +136,7 @@ def serve(commands, events):
         apps = routes.apps
         app_names.clear()
         app_names.update((client, app["name"]) for client, app in apps.items())
-        journal.set_app_names(dict(app_names, system="系统代理"))
+        journal.set_app_names(dict(app_names, system="系统代理", tun="TUN 虚拟网卡"))
         return {client: dict(app) for client, app in apps.items()}
 
     def push_system(message="", done=False):
@@ -197,7 +197,7 @@ def serve(commands, events):
         reconnect.poll(active, prepare_reconnect, launch, notify)
 
     try:
-        journal.set_app_names(dict(app_names, system="系统代理"))
+        journal.set_app_names(dict(app_names, system="系统代理", tun="TUN 虚拟网卡"))
         try:
             system.recover()
         except Exception as exc:
@@ -230,7 +230,12 @@ def serve(commands, events):
                     push_system(update)
             except Exception as exc:
                 push_system(f"系统代理检查失败。{exc}")
-            journal.poll(dict(routes.cores, system=system.core) if system.core else routes.cores)
+            sampling = dict(routes.cores)
+            if system.core:
+                sampling["system"] = system.core
+            if system.tun:
+                sampling["tun"] = system.tun
+            journal.poll(sampling)
             for client in watch_paths.keys() - routes.cores.keys():
                 del watch_paths[client]
             for client in routes.cores.keys() - watch_paths.keys():
@@ -271,6 +276,11 @@ def serve(commands, events):
                     push_system("系统代理已开启，使用 Windows 系统代理的应用将按当前模式联网。", True)
                 elif command == "system_disable":
                     push_system(system.disable() or "系统代理已关闭。", True)
+                elif command == "tun_enable":
+                    system.enable_tun(choice=data)
+                    push_system("TUN 网卡和路由已就绪。已开启的应用优先使用专用节点。", True)
+                elif command == "tun_disable":
+                    push_system(system.disable_tun(), True)
                 elif command in ("system_apply", "system_mode", "save_rules", "system_options"):
                     push_system(system.update(command, data), True)
                 elif command == "manage":
@@ -293,6 +303,8 @@ def serve(commands, events):
                     watch_paths.clear()
                     apps = app_snapshot()
                     events.put(("apps_changed", apps, routes.states(), selected, notice))
+                    if system.tun:
+                        sync_system()
                 elif command in ("protection", "protection_set", "guard_on", "guard_off"):
                     if command == "guard_on":
                         protection.enable(data)
@@ -365,7 +377,7 @@ def serve(commands, events):
                     journal.event(client, action, port=routes.ports[client], choice=routes.choice(client), detail=detail)
                     name = app_names[client]
                     events.put(("state", routes.states(), f"{name} · {notice}"))
-                    if command != "launch" and any(rule["target"] == client for rule in system.rules):
+                    if command != "launch" and (system.tun or any(rule["target"] == client for rule in system.rules)):
                         sync_system()
             except ProxyConflict as exc:
                 if command == "system_enable" and not data[1]:
@@ -383,7 +395,9 @@ def serve(commands, events):
                     continue
                 events.put(("state", routes.states(), ""))
                 events.put(("failed", command, str(exc)))
-                if command in ("enable", "disable", "apply", "save") and system.core:
+                if command in ("tun_enable", "tun_disable"):
+                    push_system()
+                if command in ("enable", "disable", "apply", "save") and (system.core or system.tun):
                     sync_system()
             finally:
                 if command == "save":
@@ -396,6 +410,11 @@ def serve(commands, events):
     finally:
         stopping.set()
         try:
+            try:
+                system.disable_tun()
+            except Exception as exc:
+                journal.event("tun", "释放 TUN 路由异常", detail=type(exc).__name__)
+                events.put(("tun_stop_failed", str(exc)))
             try:
                 system.disable()
             except Exception as exc:
@@ -738,7 +757,7 @@ class Picker:
         self.rules_button.pack(side="right", padx=(0, 7))
 
         self.system_panel = SystemPanel(frame, lambda: self.select_client("system"), self.toggle_system,
-                                        self.change_mode, self.system_options)
+                                        self.change_mode, self.system_options, toggle_tun=self.toggle_tun)
         self.system_panel.grid(row=1, column=0, sticky="ew", pady=(8, 0))
 
         apps_panel = ttk.Frame(frame, padding=(12, 9), style="Panel.TFrame")
@@ -840,7 +859,7 @@ class Picker:
         self.apply.configure(state="normal" if available and selected else "disabled")
         self.single_button.configure(state="normal" if available and selected and not self.waiting else "disabled")
         self.all_button.configure(state="normal" if available and any(self.catalog.values()) and not self.waiting else "disabled")
-        self.node_heading.set("为系统代理选择节点" if self.client == "system" else
+        self.node_heading.set("为系统代理与 TUN 选择节点" if self.client == "system" else
                               f"为 {self.apps[self.client]['name']} 选择节点")
         self.rules_button.configure(state="normal" if available else "disabled")
         self.system_panel.render(self.system, available, self.client == "system")
@@ -878,6 +897,30 @@ class Picker:
             self.status.set("请先在下方为系统代理选择节点，再开启开关。")
             return
         self.send("system_enable", (choice, False), "正在检查 Windows 设置并启动系统代理…")
+
+    def toggle_tun(self):
+        if self.busy or self.stopped or self.closing:
+            return
+        if self.system.get("tun_enabled"):
+            self.system["tun_pending"] = True
+            self.send("tun_disable", None, "正在释放 AntiWallTun 网卡和路由…")
+            return
+        self.select_client("system")
+        choice = self.selected_row() or self.system["choice"]
+        if self.system["mode"] != "direct" and not choice:
+            self.status.set("请先在下方选择系统代理与 TUN 共用的节点，再开启虚拟网卡。")
+            return
+        mode = {"direct": "直连", "rule": "规则", "global": "全局"}[self.system["mode"]]
+        destination = "直接连接" if self.system["mode"] == "direct" else " / ".join(choice)
+        if not messagebox.askyesno(
+                APP_NAME, f"开启 TUN 虚拟网卡？\n\n模式为{mode}，默认出口为{destination}。\n"
+                "TUN 会修改本机路由，接管更多程序的 TCP 和 UDP 流量。已开启的应用按进程优先分流。\n"
+                "常用私网地址已排除。公司有其他内网网段时，请先在「选项」里添加。\n\n"
+                "请先关闭其他 VPN 或 TUN。继续后 Windows 将请求管理员授权，退出时会释放网卡。",
+                parent=self.root, default=messagebox.NO):
+            return
+        self.system["tun_pending"] = True
+        self.send("tun_enable", choice, "正在检查路由并申请 TUN 的管理员权限…")
 
     def open_log(self):
         path = config_dir() / "logs" / LOG_FILENAME
@@ -1266,6 +1309,9 @@ class Picker:
                 messagebox.showwarning(APP_NAME, "Windows 代理设置未能恢复，请检查系统代理，"
                                        "重新打开本程序会重试恢复。\n" + event[-1], parent=self.root)
                 continue
+            if event[0] == "tun_stop_failed":
+                messagebox.showwarning(APP_NAME, event[-1], parent=self.root)
+                continue
             if self.closing:
                 continue
             if event[0] == "latency":
@@ -1282,6 +1328,10 @@ class Picker:
 
 
 def main():
+    import sys
+    if len(sys.argv) >= 2 and sys.argv[1] == "--tun-worker":
+        from antigravity_tun_session import worker_main
+        raise SystemExit(worker_main(*sys.argv[2:]) if len(sys.argv) == 5 else 2)
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--group", help="预选订阅名称")
     parser.add_argument("--node", help="预选节点名称")

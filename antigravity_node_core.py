@@ -275,8 +275,13 @@ class DedicatedCore:
             _remove_temp_dir(self.workdir)
 
     def _owns_listener(self):
-        output = subprocess.check_output(["netstat.exe", "-ano", "-p", "TCP"], creationflags=HIDDEN)
-        return any(len(cols) == 5 and cols[1] == f"127.0.0.1:{self.port}".encode()
+        return self._owns_port(self.port)
+
+    def _owns_port(self, port):
+        from antigravity_firewall import _system_exe
+        output = subprocess.check_output([str(_system_exe("netstat.exe")), "-ano", "-p", "TCP"],
+                                         creationflags=HIDDEN, timeout=5)
+        return any(len(cols) == 5 and cols[1] == f"127.0.0.1:{port}".encode()
                    and cols[2] == b"0.0.0.0:0" and cols[-1] == str(self.process.pid).encode()
                    for cols in (line.split() for line in output.splitlines()))
 
@@ -351,6 +356,10 @@ class DedicatedCore:
     def _chain_prefix(self, row):
         return []
 
+    def _accept_connection(self, meta):
+        return (meta.get("inboundName") == self.client + "-local" and
+                str(meta.get("inboundPort")) == str(self.port))
+
     def connection_snapshot(self):
         """Active connections on this client's listener, in selection-to-exit order."""
         payload = self._request("GET", "/connections", timeout=0.5)
@@ -365,8 +374,7 @@ class DedicatedCore:
             if not isinstance(row, dict) or not isinstance(row.get("metadata"), dict):
                 continue
             meta = row["metadata"]
-            if (meta.get("inboundName") != self.client + "-local" or
-                    str(meta.get("inboundPort")) != str(self.port) or
+            if (not self._accept_connection(meta) or
                     not isinstance(row.get("id"), str) or not isinstance(row.get("chains"), list)):
                 continue
             chain = self._chain_prefix(row)

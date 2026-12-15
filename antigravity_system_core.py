@@ -39,22 +39,22 @@ def _bypass_rules(extra):
         yield f"{kind},{subnet},DIRECT,no-resolve"
     for value in extra:
         try:
-            ip = ipaddress.ip_address(value)
+            network = ipaddress.ip_network(value, strict=False)
         except ValueError:
             yield f"DOMAIN-SUFFIX,{_domain(value)},DIRECT"
         else:
             if "%" in value:
                 raise ValueError("请填写不带区域标识的 IP 地址。")
-            kind = "IP-CIDR6" if ip.version == 6 else "IP-CIDR"
-            yield f"{kind},{ip}/{ip.max_prefixlen},DIRECT,no-resolve"
+            kind = "IP-CIDR6" if network.version == 6 else "IP-CIDR"
+            yield f"{kind},{network},DIRECT,no-resolve"
 
 
-def _plan(settings, rules, choices, keys, catalog):
+def _plan(settings, rules, choices, keys, catalog, *, tun_apps=None, internal_image=None):
     """Compile the policy into Mihomo rules and independent per-target selectors."""
     mode = settings["mode"]
-    if mode == "direct":
+    if mode == "direct" and tun_apps is None:
         return ["MATCH,DIRECT"], {}
-    if mode not in ("rule", "global"):
+    if mode not in ("rule", "global", "direct"):
         raise ValueError("请选择规则、全局或直连模式。")
     selectors = {}
 
@@ -68,8 +68,19 @@ def _plan(settings, rules, choices, keys, catalog):
         selectors[name] = keys[choice[0]] + " | " + choice[1]
         return name
 
-    default = select("system", "REJECT")
     lines = list(_bypass_rules(settings.get("bypass", ())))
+    if tun_apps is not None:
+        from antigravity_tun_rules import process_rules
+        # The unprivileged per-app and system cores must reach their upstream
+        # endpoints without being sent through the default node a second time.
+        if internal_image:
+            literal = re.escape(str(internal_image)).replace(",", r"\x2c")
+            lines.insert(0, f"PROCESS-PATH-REGEX,(?i)^{literal}$,DIRECT")
+        lines.append("DST-PORT,53,DIRECT")
+        lines.extend(process_rules(tun_apps, select))
+        if mode == "direct":
+            return lines + ["MATCH,DIRECT"], selectors
+    default = select("system", "REJECT")
     for rule in rules:
         if not rule.get("enabled", True) or (mode == "global" and not rule.get("global")):
             continue
@@ -157,7 +168,7 @@ class SystemCore(DedicatedCore):
                 if self._request("GET", path)["now"] != node:
                     raise RuntimeError("系统代理节点选择未生效。")
 
-    def configure(self, profiles, settings, rules, choices):
+    def configure(self, profiles, settings, rules, choices, *, tun_apps=None, internal_image=None):
         """Commit only after verification. A node-only switch preserves tunnels."""
         profiles = dict(profiles)
         files = self._snapshots(profiles)
@@ -172,7 +183,8 @@ class SystemCore(DedicatedCore):
                 catalog = preview.catalog()
         else:
             catalog = {}
-        lines, selectors = _plan(settings, rules, choices, keys, catalog)
+        lines, selectors = _plan(settings, rules, choices, keys, catalog,
+                                 tun_apps=tun_apps, internal_image=internal_image)
         if settings["mode"] == "rule" and settings.get("domestic"):
             self._prepare_geo()
         payload = self._config(routes, lines, selectors)
