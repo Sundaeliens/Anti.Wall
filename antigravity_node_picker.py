@@ -24,6 +24,9 @@ from antigravity_reconnect import AutoReconnect
 from antigravity_route_log import LOG_FILENAME, RouteJournal
 from antigravity_routes import CLIENT_PORTS, ClientRoutes, groups_for_node
 from antigravity_subscription_dialog import SubscriptionDialog
+from antigravity_system import DEFAULT_SETTINGS, SYSTEM_PORT, SystemProxy, ProxyConflict
+from antigravity_system_panel import SystemPanel, SystemOptions
+from antigravity_rules_dialog import RulesDialog
 from antigravity_tray import TrayIcon, restore_existing, set_taskbar_identity
 
 
@@ -117,6 +120,7 @@ def serve(commands, events):
     store = SubscriptionStore()
     routes = ClientRoutes(store)
     journal = RouteJournal(store.data_dir)
+    system = SystemProxy(store.data_dir, routes, journal)
     watch = ConnectionWatch()
     watch_paths = {}
     app_names = dict(CLIENT_NAMES)
@@ -132,8 +136,18 @@ def serve(commands, events):
         apps = routes.apps
         app_names.clear()
         app_names.update((client, app["name"]) for client, app in apps.items())
-        journal.set_app_names(dict(app_names))
+        journal.set_app_names(dict(app_names, system="系统代理"))
         return {client: dict(app) for client, app in apps.items()}
+
+    def push_system(message="", done=False):
+        events.put(("system_snapshot", system.snapshot(), message, done))
+
+    def sync_system():
+        try:
+            notice = system.refresh()
+        except Exception as exc:
+            notice = f"无法同步系统代理，请检查 Windows 代理设置。{exc}"
+        push_system(notice)
 
     def notify(client, message):
         journal.event(client, message, port=routes.ports[client], choice=routes.choice(client))
@@ -183,6 +197,11 @@ def serve(commands, events):
         reconnect.poll(active, prepare_reconnect, launch, notify)
 
     try:
+        journal.set_app_names(dict(app_names, system="系统代理"))
+        try:
+            system.recover()
+        except Exception as exc:
+            system.error = f"上次的系统代理备份恢复失败。{exc}"
         # Optional warm-up overlaps the catalog preview. A read error here is
         # handled by the mandatory guard check when the user enables a client.
         try:
@@ -192,11 +211,26 @@ def serve(commands, events):
             pass
         try:
             routes.load(legacy=read_choice())
-            events.put(("ready", routes.entries, routes.catalog, routes.states(), {}, app_snapshot()))
+            ready = ("ready", routes.entries, routes.catalog, routes.states(), {}, app_snapshot())
         except Exception as exc:
-            events.put(("startup_error", app_snapshot(), routes.states(), str(exc)))
+            ready = ("startup_error", app_snapshot(), routes.states(), str(exc))
+        notice = system.error
+        if not notice:
+            try:
+                system.load()
+            except Exception as exc:
+                notice = f"系统代理未开启。{exc}"
+                system.log("启动时未开启系统代理 · " + type(exc).__name__)
+        events.put(ready)
+        push_system(notice)
         while True:
-            journal.poll(routes.cores)
+            try:
+                update = system.poll()
+                if update:
+                    push_system(update)
+            except Exception as exc:
+                push_system(f"系统代理检查失败。{exc}")
+            journal.poll(dict(routes.cores, system=system.core) if system.core else routes.cores)
             for client in watch_paths.keys() - routes.cores.keys():
                 del watch_paths[client]
             for client in routes.cores.keys() - watch_paths.keys():
@@ -226,11 +260,20 @@ def serve(commands, events):
                         journal.event(client, "代理进程意外退出", port=routes.ports[client], choice=routes.choice(client))
                     names = "、".join(app_names[c] for c in exited)
                     events.put(("state", routes.states(), f"{names} 的代理已退出，可用开关重新开启。"))
+                    sync_system()
                 continue
             if command == "close":
                 break
             try:
-                if command == "manage":
+                if command == "system_enable":
+                    choice, takeover = data
+                    system.enable(choice=choice, takeover=takeover)
+                    push_system("系统代理已开启，使用 Windows 系统代理的应用将按当前模式联网。", True)
+                elif command == "system_disable":
+                    push_system(system.disable() or "系统代理已关闭。", True)
+                elif command in ("system_apply", "system_mode", "save_rules", "system_options"):
+                    push_system(system.update(command, data), True)
+                elif command == "manage":
                     events.put(("manager", routes.entries, store.imports()))
                 elif command in ("add_app", "edit_app", "remove_app", "refresh_paths"):
                     selected = None
@@ -243,6 +286,8 @@ def serve(commands, events):
                         routes.edit_app(*data)
                         notice = "应用设置已保存。"
                     elif command == "remove_app":
+                        if any(rule["target"] == data for rule in system.rules):
+                            raise ValueError("请先在规则管理中删除或改绑该应用的域名规则。")
                         routes.remove_app(data)
                         notice = "已从列表移除应用。"
                     watch_paths.clear()
@@ -269,6 +314,7 @@ def serve(commands, events):
                             action = "订阅更新后路由生效" if state["enabled"] else "节点已移除，代理关闭"
                             journal.event(client, action, port=state["port"], choice=state["choice"] or previous[client]["choice"])
                     events.put(("saved", routes.entries, routes.catalog, routes.states(), renames))
+                    sync_system()
                 elif command == "probe":
                     batch.submit(probe_batch, dict(routes.profiles), events, tuple(data), stopping)
                 else:
@@ -319,6 +365,13 @@ def serve(commands, events):
                     journal.event(client, action, port=routes.ports[client], choice=routes.choice(client), detail=detail)
                     name = app_names[client]
                     events.put(("state", routes.states(), f"{name} · {notice}"))
+                    if command != "launch" and any(rule["target"] == client for rule in system.rules):
+                        sync_system()
+            except ProxyConflict as exc:
+                if command == "system_enable" and not data[1]:
+                    events.put(("proxy_conflict", data[0], str(exc)))
+                else:
+                    events.put(("failed", command, str(exc)))
             except Exception as exc:
                 # Exception text can include subscription URLs or credentials.
                 target = data[0] if command in ("apply", "enable", "protection_set") else data
@@ -330,6 +383,8 @@ def serve(commands, events):
                     continue
                 events.put(("state", routes.states(), ""))
                 events.put(("failed", command, str(exc)))
+                if command in ("enable", "disable", "apply", "save") and system.core:
+                    sync_system()
             finally:
                 if command == "save":
                     try:
@@ -341,6 +396,11 @@ def serve(commands, events):
     finally:
         stopping.set()
         try:
+            try:
+                system.disable()
+            except Exception as exc:
+                system.log("恢复 Windows 代理失败 · " + type(exc).__name__)
+                events.put(("restore_failed", str(exc)))
             for client in CLIENT_NAMES:
                 reconnect.forget(client)
             protection.close()
@@ -355,9 +415,38 @@ def serve(commands, events):
                 events.put(("stopped",))
 
 
+def _check_indicator(root, style):
+    # The clam theme draws a cross. Use a check mark that is independent of
+    # installed symbol fonts, keeping ttk's keyboard and variable bindings.
+    if "AntiWall.indicator" not in style.element_names():
+        size = max(15, round(root.winfo_fpixels("11p")))
+
+        def image(color, checked):
+            box = tk.PhotoImage(master=root, width=size + 5, height=size)
+            box.put(color, to=(0, 0, size, size))
+            if not checked:
+                box.put("#ffffff", to=(1, 1, size - 1, size - 1))
+                return box
+            for x in range(round(size * .19), round(size * .82)):
+                y = round(size * .68 - abs(x - size * .40))
+                box.put("#ffffff", to=(x, y - 1, x + 1, y + max(2, size // 8)))
+            return box
+
+        off, on = image("#82add4", False), image("#1765c1", True)
+        inactive, inactive_on = image("#c7d6e5", False), image("#89a8c5", True)
+        root.check_images = (off, on, inactive, inactive_on)
+        style.element_create("AntiWall.indicator", "image", off, ("disabled", "selected", inactive_on),
+                             ("disabled", inactive), ("selected", on))
+    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+        ("AntiWall.indicator", {"side": "left", "sticky": ""}),
+        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+            ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+
+
 def configure_theme(root):
     style = ttk.Style(root)
     style.theme_use("clam")
+    _check_indicator(root, style)
     font = ("Microsoft YaHei UI", 10)
     root.option_add("*TCombobox*Listbox.font", font)
     root.option_add("*TCombobox*Listbox.background", "#ffffff")
@@ -597,6 +686,7 @@ class Picker:
         self.root = root
         self.initial = initial
         self.client = "antigravity"
+        self.system = dict(DEFAULT_SETTINGS, enabled=False, port=SYSTEM_PORT, autostart=False, rules=[], error="")
         self.apps = {c: {"name": CLIENT_NAMES[c], "port": port, "path": "", "kind": "preset"}
                      for c, port in CLIENT_PORTS.items()}
         self.states = {c: {"enabled": False, "choice": None, "port": port} for c, port in CLIENT_PORTS.items()}
@@ -631,10 +721,10 @@ class Picker:
         frame = ttk.Frame(root, padding=(14, 11))
         frame.grid(sticky="nsew", padx=6, pady=6)
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(2, weight=1)
+        frame.rowconfigure(3, weight=1)
         header = ttk.Frame(frame)
         header.grid(row=0, column=0, sticky="ew")
-        ttk.Label(header, text="应用代理", style="Heading.TLabel").pack(side="left")
+        ttk.Label(header, text="代理管理", style="Heading.TLabel").pack(side="left")
         self.settings_button = ttk.Button(header, text="设置", command=self.settings)
         self.settings_button.pack(side="right")
         self.manage_button = ttk.Button(header, text="订阅管理", command=self.manage)
@@ -644,9 +734,15 @@ class Picker:
         self.log_button.pack(side="right", padx=(0, 7))
         self.guard_button = ttk.Button(header, text="防直连", command=self.show_protection)
         self.guard_button.pack(side="right", padx=(0, 7))
+        self.rules_button = ttk.Button(header, text="规则管理", command=self.show_rules)
+        self.rules_button.pack(side="right", padx=(0, 7))
+
+        self.system_panel = SystemPanel(frame, lambda: self.select_client("system"), self.toggle_system,
+                                        self.change_mode, self.system_options)
+        self.system_panel.grid(row=1, column=0, sticky="ew", pady=(8, 0))
 
         apps_panel = ttk.Frame(frame, padding=(12, 9), style="Panel.TFrame")
-        apps_panel.grid(row=1, column=0, sticky="ew", pady=(9, 9))
+        apps_panel.grid(row=2, column=0, sticky="ew", pady=(8, 8))
         apps_header = ttk.Frame(apps_panel)
         apps_header.pack(fill="x", pady=(0, 7))
         ttk.Label(apps_header, text="应用列表", style="Section.TLabel").pack(side="left")
@@ -654,11 +750,11 @@ class Picker:
                                      command=self.edit_application)
         self.add_button.pack(side="right")
         self.app_list = AppList(apps_panel, self.select_client, self.toggle_client, self.launch_client,
-                                self.edit_application, self.remove_application)
+                                self.edit_application, self.remove_application, self.show_rules)
         self.app_list.pack(fill="x")
 
         panel = ttk.Frame(frame, padding=(12, 11), style="Panel.TFrame")
-        panel.grid(row=2, column=0, sticky="nsew")
+        panel.grid(row=3, column=0, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
         toolbar = ttk.Frame(panel)
@@ -675,8 +771,8 @@ class Picker:
         table.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(table, columns=("node", "group", "delay"), show="headings",
                                  selectmode="browse", height=4)
-        for field, label, width, anchor in (("node", "节点", 158, "w"), ("group", "订阅", 77, "w"),
-                                            ("delay", "延迟", 68, "e")):
+        for field, label, width, anchor in (("node", "节点", 158, "w"), ("group", "订阅", 125, "w"),
+                                            ("delay", "延迟", 100, "e")):
             self.tree.heading(field, text=label, anchor=anchor)
             self.tree.column(field, width=width, minwidth=48, anchor=anchor, stretch=(field == "node"))
         self.tree.tag_configure("unreachable", foreground="#935625")
@@ -698,7 +794,7 @@ class Picker:
         self.progress = tk.StringVar(root)
         self.status = tk.StringVar(root, value="正在读取节点…")
         footer = ttk.Frame(frame)
-        footer.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        footer.grid(row=4, column=0, sticky="ew", pady=(6, 0))
         footer.columnconfigure(0, weight=1)
         # Let the window size the message column. A label sized to its text
         # otherwise resizes the entire window on every proxy state change.
@@ -717,7 +813,13 @@ class Picker:
         # and status updates must not resize the window or hide the controls.
         root.update_idletasks()
         width = min(1000, max(1, root.winfo_screenwidth() - 32))
-        height = min(root.winfo_reqheight(), root.maxsize()[1])
+        height_limit = min(root.maxsize()[1], root.winfo_screenheight() - 85)
+        overflow = root.winfo_reqheight() - height_limit
+        if overflow > 45:
+            lines = 2 if overflow > 90 else 3
+            self.app_list.canvas.configure(height=lines * self.app_list.row_height)
+            root.update_idletasks()
+        height = min(root.winfo_reqheight(), height_limit)
         root.geometry(f"{width}x{height}")
         root.minsize(width, height)
         root.maxsize(width, height)
@@ -738,11 +840,44 @@ class Picker:
         self.apply.configure(state="normal" if available and selected else "disabled")
         self.single_button.configure(state="normal" if available and selected and not self.waiting else "disabled")
         self.all_button.configure(state="normal" if available and any(self.catalog.values()) and not self.waiting else "disabled")
-        self.node_heading.set(f"为 {self.apps[self.client]['name']} 选择节点")
+        self.node_heading.set("为系统代理选择节点" if self.client == "system" else
+                              f"为 {self.apps[self.client]['name']} 选择节点")
+        self.rules_button.configure(state="normal" if available else "disabled")
+        self.system_panel.render(self.system, available, self.client == "system")
         observed = dict(self.recovery_status)
         observed.update(dict.fromkeys(self.connected, "connected"))
         observed.update(self.observed_proxies)
         self.app_list.render(self.apps, self.states, self.client, available, self.pending_enable, observed)
+
+    def show_rules(self, client=None):
+        if self.dialog and self.dialog.winfo_exists():
+            self.dialog.lift()
+        elif self.system["error"]:
+            messagebox.showerror(APP_NAME, self.system["error"], parent=self.root)
+        elif not self.busy:
+            self.dialog = RulesDialog(self.root, self.send, self.apps, self.states, self.system["rules"],
+                                      config_dir() / "logs" / LOG_FILENAME, client=client)
+
+    def system_options(self):
+        if self.dialog and self.dialog.winfo_exists():
+            self.dialog.lift()
+        elif not self.busy:
+            self.dialog = SystemOptions(self.root, self.send, self.system)
+
+    def change_mode(self, mode):
+        if self.system["mode"] != mode:
+            self.send("system_mode", mode, "正在切换系统代理模式…")
+
+    def toggle_system(self):
+        self.select_client("system")
+        if self.system["enabled"]:
+            self.send("system_disable", None, "正在恢复原 Windows 代理设置…")
+            return
+        choice = self.selected_row() or self.system["choice"]
+        if self.system["mode"] != "direct" and not choice:
+            self.status.set("请先在下方为系统代理选择节点，再开启开关。")
+            return
+        self.send("system_enable", (choice, False), "正在检查 Windows 设置并启动系统代理…")
 
     def open_log(self):
         path = config_dir() / "logs" / LOG_FILENAME
@@ -840,7 +975,8 @@ class Picker:
         filter_group = self.group_combo.get() if self.group_combo.current() > 0 else None
         choices = [(group, node) for group, nodes in self.catalog.items()
                    if filter_group is None or group == filter_group for node in nodes]
-        candidate = self.candidates.get(self.client) or self.states[self.client]["choice"]
+        state = self.system if self.client == "system" else self.states[self.client]
+        candidate = self.candidates.get(self.client) or state["choice"]
         position = self.tree.yview()[0]
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
@@ -875,7 +1011,9 @@ class Picker:
 
     def apply_node(self):
         choice = self.selected_row()
-        if choice:
+        if choice and self.client == "system":
+            self.send("system_apply", choice, "正在保存系统代理节点…")
+        elif choice:
             self.send("apply", (self.client, choice), f"正在为 {self.apps[self.client]['name']} 保存节点…")
 
     def launch_client(self, client):
@@ -914,7 +1052,7 @@ class Picker:
         if len(entries) > len(groups):
             notice = "部分订阅缺少节点文件，可在订阅管理中更新。"
         self.status.set(notice or ("请在订阅管理中添加订阅。" if not groups else
-                        ("订阅已保存。" if kind == "saved" else "选择节点后可应用到当前客户端。")))
+                        ("订阅已保存。" if kind == "saved" else "点击系统代理或应用行，在下方选节点并点击「应用节点」。")))
 
     def delay_text(self, choice):
         if choice in self.waiting:
@@ -1011,11 +1149,32 @@ class Picker:
         elif not self.closing:
             self.closing = True
             self.controls()
-            self.status.set("正在停止专用代理…")
+            self.status.set("正在恢复系统设置并停止代理…")
             self.commands.put(("close", None))
 
     def handle(self, event):
         kind = event[0]
+        if kind == "system_snapshot":
+            _, self.system, message, done = event
+            if done:
+                self.busy = False
+                if isinstance(self.dialog, (RulesDialog, SystemOptions)) and self.dialog.winfo_exists():
+                    self.dialog.destroy()
+            if message:
+                self.status.set(message)
+            self.controls()
+            return
+        if kind == "proxy_conflict":
+            self.busy = False
+            if not self.hidden_to_tray and messagebox.askyesno(
+                    APP_NAME, "Windows 已有代理或 PAC。要临时切换为 Anti.Wall 吗？\n\n"
+                    "建议先关闭 Clash 的系统代理，避免两边同时改设置。\n"
+                    "关闭 Anti.Wall 系统代理时会恢复之前的设置。", parent=self.root, default=messagebox.NO):
+                self.send("system_enable", (event[1], True), "正在接管系统代理…")
+            else:
+                self.status.set("未接管，原 Windows 代理设置保持不变。")
+                self.controls()
+            return
         if kind == "reconnect_notice":
             self.status.set(event[1])
             return
@@ -1045,9 +1204,9 @@ class Picker:
             self.set_catalog(event)
         elif kind == "apps_changed":
             self.apps, self.states, selected, notice = event[1:]
-            for removed in self.candidates.keys() - self.apps.keys():
+            for removed in self.candidates.keys() - self.apps.keys() - {"system"}:
                 del self.candidates[removed]
-            self.client = selected or (self.client if self.client in self.apps else "antigravity")
+            self.client = selected or (self.client if self.client == "system" or self.client in self.apps else "antigravity")
             if isinstance(self.dialog, AppEditor) and self.dialog.winfo_exists():
                 self.dialog.saved()
             self.refresh_nodes(reveal=True)
@@ -1069,6 +1228,10 @@ class Picker:
         elif kind == "startup_error":
             self.apps, self.states = event[1:3]
             self.status.set(event[-1])
+        elif (kind == "failed" and event[1] in ("save_rules", "system_options")
+              and isinstance(self.dialog, (RulesDialog, SystemOptions)) and self.dialog.winfo_exists()):
+            self.dialog.failed(event[-1])
+            self.status.set("设置未保存。")
         elif kind == "failed" and event[1] in ("add_app", "edit_app") and isinstance(self.dialog, AppEditor) and self.dialog.winfo_exists():
             self.dialog.failed(event[-1])
             self.status.set("应用设置未保存。")
@@ -1099,6 +1262,10 @@ class Picker:
                     return
                 self.controls()
                 return
+            if event[0] == "restore_failed":
+                messagebox.showwarning(APP_NAME, "Windows 代理设置未能恢复，请检查系统代理，"
+                                       "重新打开本程序会重试恢复。\n" + event[-1], parent=self.root)
+                continue
             if self.closing:
                 continue
             if event[0] == "latency":
@@ -1118,6 +1285,7 @@ def main():
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--group", help="预选订阅名称")
     parser.add_argument("--node", help="预选节点名称")
+    parser.add_argument("--tray", action="store_true", help="启动后最小化到通知区域")
     args = parser.parse_args()
     set_taskbar_identity()
     root = tk.Tk()
@@ -1142,7 +1310,10 @@ def main():
             return
         initial = (args.group, args.node)
         picker = Picker(root, initial)
-        root.deiconify()
+        if args.tray and picker._ensure_tray():
+            picker.hide_to_tray()
+        else:
+            root.deiconify()
         try:
             root.mainloop()
         finally:

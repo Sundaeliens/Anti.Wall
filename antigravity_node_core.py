@@ -15,13 +15,18 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from threading import Lock
 import time
 from urllib.parse import quote, urlencode
 
 from antigravity_clients import CLIENT_NAMES, launch_client
-from antigravity_settings import configured_app_path
+from antigravity_settings import configured_app_path, config_dir
+
+
+def core_dir():
+    return config_dir().parent / "core"
 
 
 HIDDEN = subprocess.CREATE_NO_WINDOW
@@ -195,7 +200,10 @@ class DedicatedCore:
         self._files = {}
         self._running_routes = {}
         self._preview = None
-        self.core_source = Path(os.environ["ProgramFiles"]) / "Clash Verge" / "verge-mihomo.exe"
+        self.core_source = core_dir() / "mihomo.exe"
+        # Source checkouts can use the installed engine for development.
+        if not getattr(sys, "frozen", False) and not self.core_source.is_file():
+            self.core_source = Path(os.environ["ProgramFiles"]) / "Clash Verge" / "verge-mihomo.exe"
         self.port = port
         self.client = client
         self.group_url = "/proxies/" + quote(CLIENT_NAMES.get(client, client) + " pinned exit", safe="")
@@ -204,7 +212,7 @@ class DedicatedCore:
 
     def __enter__(self):
         if not self.core_source.is_file():
-            raise RuntimeError("找不到已安装的 Clash Verge 内核。")
+            raise RuntimeError("缺少便携内核。请把完整的 core 文件夹放在 Anti.Wall 程序旁边（需含 mihomo.exe）。")
         try:
             self.port = _available_port(self.port)
         except OSError:
@@ -340,6 +348,9 @@ class DedicatedCore:
                 return group, node
         return None
 
+    def _chain_prefix(self, row):
+        return []
+
     def connection_snapshot(self):
         """Active connections on this client's listener, in selection-to-exit order."""
         payload = self._request("GET", "/connections", timeout=0.5)
@@ -358,7 +369,7 @@ class DedicatedCore:
                     str(meta.get("inboundPort")) != str(self.port) or
                     not isinstance(row.get("id"), str) or not isinstance(row.get("chains"), list)):
                 continue
-            chain = []
+            chain = self._chain_prefix(row)
             for hop in reversed(row["chains"]):
                 if not isinstance(hop, str):
                     continue

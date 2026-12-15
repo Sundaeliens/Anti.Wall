@@ -166,11 +166,15 @@ class _AppRow(tk.Frame):
         self.launch.pack(side="left")
         self.more = ttk.Button(self.actions, text="···", width=2, style="AppRow.TButton", command=self.popup)
         self.more.pack(side="left", padx=(4, 0))
+        self.rules = ttk.Button(self.actions, text="规则", width=4, style="AppRow.TButton",
+                                command=lambda: owner.on_rules(app_id))
+        if owner.on_rules:
+            self.rules.pack(side="left", padx=(4, 0))
         self.cells = (self, self.name_cell, self.icon, self.name, self.port, self.node, self.status)
         for widget in self.cells:
             widget.bind("<Button-1>", self.select)
             widget.configure(cursor="hand2")
-        for widget in (*self.cells, self.toggle, self.actions, self.launch, self.more):
+        for widget in (*self.cells, self.toggle, self.actions, self.launch, self.more, self.rules):
             widget.bind("<MouseWheel>", owner.wheel, add="+")
             widget.bind("<FocusIn>", lambda event: owner.reveal(self), add="+")
         for key in ("<Button-1>", "<Return>", "<space>"):
@@ -250,13 +254,15 @@ class _AppRow(tk.Frame):
         self.toggle.coords(self.thumb, x - 7, 4, x + 7, 18)
         self.launch.configure(state="normal" if available and enabled else "disabled")
         self.more.configure(state="normal" if available else "disabled")
+        self.rules.configure(state="normal" if available else "disabled")
 
 
 class AppList(ttk.Frame):
-    def __init__(self, parent, on_select, on_toggle, on_launch, on_edit, on_remove):
+    def __init__(self, parent, on_select, on_toggle, on_launch, on_edit, on_remove, on_rules=None):
         super().__init__(parent)
         self.on_select, self.on_toggle, self.on_launch = on_select, on_toggle, on_launch
         self.on_edit, self.on_remove = on_edit, on_remove
+        self.on_rules = on_rules
         self.rows = {}
         self.order = ()
         self.selected = None
@@ -275,7 +281,7 @@ class AppList(ttk.Frame):
                      font=("Microsoft YaHei UI", 9, "bold")).grid(
                          row=0, column=i, sticky="ew", pady=4, padx=7 if i == 0 else 3)
         self.canvas = tk.Canvas(self, borderwidth=0, highlightthickness=0, width=1,
-                                height=5*self.row_height, background=WHITE, yscrollincrement=self.row_height)
+                                height=(4 if on_rules else 5)*self.row_height, background=WHITE, yscrollincrement=self.row_height)
         self.canvas.grid(row=1, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         scroll.grid(row=1, column=1, sticky="ns")
