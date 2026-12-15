@@ -164,7 +164,7 @@ class NodeLockTests(unittest.TestCase):
         process.poll.return_value = None
         routes.launch.side_effect = lambda client: setattr(core, "app", process)
         watch.return_value.connected = set()
-        watch.return_value.other_proxies = {}
+        watch.return_value.alerts.return_value = {}
         verified = []
 
         def poll(active, prepare, launch, notify):

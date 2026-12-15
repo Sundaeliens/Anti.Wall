@@ -37,6 +37,32 @@ class GuardTargetTests(unittest.TestCase):
         server = self.file(main.parent / "resources/bin/language_server.exe")
         self.file(main.parent / "resources/elevate.exe")
         self.assertEqual(guard_targets("antigravity", main), (main, server))
+        helper = self.file(main.parent / "resources/bin/agy-desktop-helper.exe")
+        self.assertEqual(guard_targets("antigravity", main), (main, server, helper))
+
+    def test_codex_cua_caches_are_scoped_and_reparse_points_fail_closed(self):
+        main = self.desktop(self.local / "Programs/Codex", "Codex.exe")
+        worker = self.file(main.parent / "resources/codex.exe")
+        root = self.local / "OpenAI/Codex/runtimes/cua_node"
+        files = ["node.exe", "node_repl.exe",
+                 "node_modules/@oai/sky/bin/windows/codex-computer-use.exe",
+                 "node_modules/@oai/cua/bin/windows/codex-computer-use.exe",
+                 "node_modules/@oai/sky/bin/windows/swift/x64/codex-computer-use-swift.exe"]
+        expected = {main, worker}
+        for folder in (root / "1234567890abcdef/bin", root / "FEDCBA0987654321/bin",
+                       main.parent / "resources/cua_node/bin"):
+            expected.update(self.file(folder / name) for name in files)
+            self.file(folder / "other/node.exe")
+            self.file(folder / "node_modules/@oai/other/bin/windows/codex-computer-use.exe")
+        self.file(root / "latest/bin/node_repl.exe")
+        self.file(root / "1234567890abcdeg/bin/node_repl.exe")
+        self.file(self.local / "Rider/bin/node_repl.exe")
+        self.assertEqual(set(guard_targets("codex", main)), expected)
+        outside = self.file(self.local / "outside/bin/node_repl.exe")
+        subprocess.run([os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(root / "0123456789abcdef"),
+                        str(outside.parent.parent)], capture_output=True, check=True, timeout=5)
+        with self.assertRaisesRegex(ValueError, "重定向"):
+            guard_targets("codex", main)
 
     def test_standalone_codex_collects_dedicated_worker_only(self):
         main = self.desktop(self.local / "Programs/Codex", "Codex.exe")

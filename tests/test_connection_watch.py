@@ -8,7 +8,7 @@ import sys
 import unittest
 from unittest.mock import Mock
 
-from antigravity_connection_watch import ConnectionWatch, _WindowsTables, _owners
+from antigravity_connection_watch import ConnectionWatch, RouteAlert, _WindowsTables, _owners
 
 
 class ProcessOwnershipTests(unittest.TestCase):
@@ -46,6 +46,74 @@ class WatchTests(unittest.TestCase):
     def sample(self, active_paths=None, core_pids=None):
         self.watch._next_poll = 0
         self.watch.poll(self.journal, self.ports, active_paths=active_paths, core_pids=core_pids)
+
+    def test_parallel_public_and_other_proxy_routes_clear_independently(self):
+        loop = ipaddress.ip_address("127.0.0.1")
+        own, other = (10, loop, 17899), (11, loop, 17896)
+        remote = (11, ipaddress.ip_address("8.8.8.8"), 443)
+        remote6 = (11, ipaddress.ip_address("2001:4860:4860::8888"), 443)
+        self.api.processes.return_value.update({50: (1, "AntiWall.Core.exe"), 51: (1, "AntiWall.Core.exe")})
+        endpoints = {own, other, remote, remote6}
+
+        def connections(owners, proxies, peers):
+            peers.update({own: 50, other: 51})
+            return endpoints
+
+        self.api.connections.side_effect = connections
+        self.sample({"codex": None}, {"codex": 50})
+        self.sample({"codex": None}, {"codex": 50})
+        self.assertEqual(self.watch.connected, {"codex"})
+        self.assertEqual(self.watch.alerts(tun_active=False), {"codex": RouteAlert("其他代理 + 公网")})
+        self.assertEqual(self.journal.event.call_count, 4)
+        for event in self.journal.event.call_args_list:
+            if event.args[1] == "进程连接专用端口":
+                self.assertEqual(event.kwargs["port"], 17899)
+            else:
+                self.assertIsNone(event.kwargs["port"])
+                self.assertIn("期望专用端口=127.0.0.1:17899", event.kwargs["detail"])
+        endpoints.remove(other)
+        endpoints.remove(remote)
+        self.sample()
+        self.assertEqual(self.journal.event.call_args.args[1], "当前未再观察到其他本地代理连接")
+        self.assertEqual(self.watch.alerts(tun_active=False), {"codex": RouteAlert("发现公网 TCP")})
+        self.assertTrue(self.watch.alerts(tun_active=True)["codex"].check_only)
+        self.assertIn("TUN", self.watch.alerts(tun_active=True)["codex"].text)
+        endpoints.remove(remote6)
+        self.sample()
+        self.assertEqual(self.journal.event.call_args.args[1], "当前未再观察到公网 TCP 连接")
+        self.assertEqual(self.watch.alerts(tun_active=False), {})
+        self.assertEqual(self.watch.connected, {"codex"})
+
+    def test_system_process_routing_is_not_in_itself_a_wrong_exit(self):
+        loop = ipaddress.ip_address("127.0.0.1")
+        shared, other = (10, loop, 17896), (11, loop, 7897)
+        self.api.processes.return_value.update({51: (1, "AntiWall.Core.exe"), 52: (1, "Clash.exe")})
+        endpoints = {shared}
+
+        def connections(owners, proxies, peers):
+            peers.update({shared: 51, other: 52})
+            return endpoints
+
+        self.api.connections.side_effect = connections
+        self.sample({"codex": None}, {"codex": 50, "system": 53})
+        self.assertFalse(self.watch.alerts(tun_active=False)["codex"].check_only)
+        self.sample({"codex": None}, {"codex": 50, "system": 51})
+        self.assertTrue(self.watch.alerts(tun_active=False)["codex"].check_only)
+        endpoints.add(other)
+        self.sample({"codex": None}, {"codex": 50, "system": 51})
+        self.assertEqual(self.watch.alerts(tun_active=False)["codex"], RouteAlert("多个本地代理"))
+
+    def test_lan_and_unverified_local_ipc_do_not_trigger_public_alerts(self):
+        self.api.connections.return_value = {
+            (11, ipaddress.ip_address(addr), 443) for addr in (
+                "127.0.0.1", "::1", "10.0.1.1", "172.16.1.1", "192.168.0.1", "169.254.1.2",
+                "100.64.0.1", "198.18.0.1", "fc00::1", "fe80::2", "fec0::1", "ff02::1")
+        }
+        self.sample()
+        self.assertEqual(self.watch.alerts(tun_active=False), {})
+        self.api.connections.return_value.add((11, ipaddress.ip_address("8.8.8.8"), 443))
+        self.sample(active_paths={})
+        self.assertEqual(self.watch.alerts(tun_active=False), {})
 
     def test_detail_and_sampling_gaps(self):
         own = (10, ipaddress.ip_address("127.0.0.1"), 17899)
@@ -114,14 +182,18 @@ class WatchTests(unittest.TestCase):
     def test_switching_off_and_sampling_errors_clear_last_proxy(self):
         self.watch.other_proxies = {"codex": "Clash :7897"}
         self.watch.connected = {"codex"}
+        self.watch.public_tcp = {"codex"}
         self.watch.poll(self.journal, self.ports, active_paths={})
         self.assertEqual(self.watch.other_proxies, {})
+        self.assertEqual(self.watch.public_tcp, set())
         self.assertEqual(self.watch.connected, set())
         self.watch.other_proxies = {"codex": "Clash :7897"}
         self.watch.connected = {"codex"}
+        self.watch.public_tcp = {"codex"}
         self.api.processes.side_effect = OSError("failed")
         self.sample({"codex": Path("C:/Apps/Codex.exe")})
         self.assertEqual(self.watch.other_proxies, {})
+        self.assertEqual(self.watch.public_tcp, set())
         self.assertEqual(self.watch.connected, set())
 
     def test_nested_custom_app_overrides_previous_inherited_identity(self):

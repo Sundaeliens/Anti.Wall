@@ -122,6 +122,22 @@ class SystemControllerTests(unittest.TestCase):
         client_core.__exit__.assert_not_called()
         self.win.enable.assert_called_once()
 
+    def test_system_skips_unavailable_process_and_refreshes_enabled_apps(self):
+        exe = Path(r"C:\Test\Codex.exe")
+        self.routes.cores.update(codex=Mock(), claude=Mock())
+        self.routes.app_path.side_effect = lambda client: exe if client == "codex" else None
+        with patch("antigravity_tun_rules.guard_targets", return_value=(exe,)):
+            self.proxy.enable(choice=self.choice)
+            self.assertEqual(self.core.configure.call_args.kwargs["system_apps"], {"codex": [str(exe)]})
+            warnings = [c for c in self.journal.event.call_args_list if c.args[0] == "claude"]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("进程分流", warnings[0].args[1])
+            self.assertEqual(warnings[0].kwargs["port"], system.SYSTEM_PORT)
+            self.routes.cores.clear()
+            self.assertFalse(self.proxy.refresh())
+            self.assertEqual(self.core.configure.call_args.kwargs["system_apps"], {})
+            self.win.disable.assert_not_called()
+
     def test_direct_needs_no_node_but_global_requires_one(self):
         self.proxy.update("system_mode", "direct")
         self.proxy.enable()

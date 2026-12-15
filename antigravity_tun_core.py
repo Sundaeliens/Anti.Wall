@@ -78,11 +78,6 @@ class TunCore(SystemCore):
     def _accept_connection(self, meta):
         return str(meta.get("type", "")).lower() == "tun"
 
-    def _chain_prefix(self, row):
-        if str(row.get("rule", "")).lower().startswith("process"):
-            return ["进程规则"]
-        return super()._chain_prefix(row)
-
     def _adapter(self):
         return self._request("GET", "/configs", timeout=2).get("tun", {})
 

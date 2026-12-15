@@ -10,10 +10,20 @@ import xml.etree.ElementTree as ET
 from antigravity_clients import CLIENT_NAMES, _PACKAGES, _electron_directory
 
 
+# Shared by the packaged runtime and its per-user, versioned copies.
+_CUA_FILES = (
+    "node.exe", "node_repl.exe",
+    "node_modules/@oai/cua/bin/windows/codex-computer-use.exe",
+    "node_modules/@oai/cua/bin/windows/x64/codex-computer-use.exe",
+    "node_modules/@oai/sky/bin/windows/codex-computer-use.exe",
+    "node_modules/@oai/sky/bin/windows/swift/x64/codex-computer-use-swift.exe",
+)
+_AG_SERVER = "resources/bin/language_server.exe"
+
 # These paths are relative to a verified desktop installation. Never match an
 # executable by basename across the system (Rider also installs a codex.exe).
 _HELPERS = {
-    "antigravity": ("resources/bin/language_server.exe",),
+    "antigravity": (_AG_SERVER, "resources/bin/agy-desktop-helper.exe"),
     "claude": (
         "resources/claude-ssh-broker.exe", "resources/claude-ssh-proxy.exe",
         "resources/cowork-svc.exe", "resources/chrome-native-host.exe",
@@ -22,10 +32,7 @@ _HELPERS = {
     "codex": (
         "Codex.exe", "resources/codex.exe", "resources/codex-command-runner.exe",
         "resources/codex-code-mode-host.exe", "chrome_proxy.exe",
-        "resources/cua_node/bin/node.exe", "resources/cua_node/bin/node_repl.exe",
-        "resources/cua_node/bin/node_modules/@oai/cua/bin/windows/codex-computer-use.exe",
-        "resources/cua_node/bin/node_modules/@oai/cua/bin/windows/x64/codex-computer-use.exe",
-        "resources/cua_node/bin/node_modules/@oai/sky/bin/windows/swift/x64/codex-computer-use-swift.exe",
+        *("resources/cua_node/bin/" + name for name in _CUA_FILES),
         "resources/plugins/openai-bundled/plugins/chrome/extension-host/windows/x64/extension-host.exe",
     ),
 }
@@ -106,6 +113,9 @@ def _cached_helpers(client, local):
         for version in _children(local / "OpenAI/Codex/bin", r"[0-9a-f]{16}"):
             for name in _CODEX_BIN:
                 yield version / name
+        for version in _children(local / "OpenAI/Codex/runtimes/cua_node", r"[0-9a-f]{16}"):
+            for name in _CUA_FILES:
+                yield version / "bin" / name
     elif client == "claude":
         family = _PACKAGES["claude"][0]
         roots = [local / "Packages" / family / "LocalCache/Roaming/Claude/claude-code"]
@@ -142,14 +152,23 @@ def guard_targets(client, configured_path):
         raise ValueError("无法确认 Antigravity 安装目录及语言服务。")
     if not _existing(main) or not _electron_directory(main.parent):
         raise ValueError(f"缺少可确认的 {CLIENT_NAMES[client]} 桌面安装或主程序。")
-    files = [main]
+    return (main, *installed_helpers(client, main))
+
+
+def installed_helpers(client, main):
+    """Recheck a previously verified installation without invoking AppX on every poll."""
+    local = Path(os.environ["LOCALAPPDATA"]).resolve(strict=True)
+    files = {}
     for rel in _HELPERS[client]:
         helper = main.parent / rel
         if _existing(helper):
-            files.append(helper)
-        elif client == "antigravity":
+            if helper != main:
+                files[helper] = None
+        elif client == "antigravity" and rel == _AG_SERVER:
             raise ValueError("未找到 Antigravity 专用语言服务，无法启用防直连。")
-    files.extend(path for path in _cached_helpers(client, local) if _existing(path))
+    for helper in _cached_helpers(client, local):
+        if _existing(helper):
+            files[helper] = None
     if client == "codex" and not any(p.name.lower() == "codex.exe" and p.parent != main.parent for p in files):
         raise ValueError("未找到 Codex 专用后台程序，无法启用防直连。")
-    return tuple(dict.fromkeys(files))
+    return tuple(files)

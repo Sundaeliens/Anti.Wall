@@ -255,11 +255,13 @@ def serve(commands, events):
                     watch_paths[client] = None
                     journal.event(client, "无法读取客户端路径", detail="请检查设置中的客户端安装路径。")
             core_pids = {client: core.process.pid for client, core in routes.cores.items() if core.process}
+            if system.core and system.core.process:
+                core_pids["system"] = system.core.process.pid
             watch.poll(journal, routes.ports, active_paths=watch_paths, core_pids=core_pids)
             protection.poll(routes.cores, notify)
             if commands.empty():
                 poll_updates()
-            observed = (dict(watch.other_proxies), frozenset(watch.connected), reconnect.progress())
+            observed = (watch.alerts(tun_active=bool(system.tun)), frozenset(watch.connected), reconnect.progress())
             if observed != reported_routes:
                 reported_routes = observed
                 events.put(("observed_routes", *observed))
@@ -316,7 +318,7 @@ def serve(commands, events):
                     watch_paths.clear()
                     apps = app_snapshot()
                     events.put(("apps_changed", apps, routes.states(), selected, notice))
-                    if system.tun:
+                    if system.tun or system.core:
                         sync_system()
                 elif command in ("protection", "protection_set", "guard_on", "guard_off"):
                     if command == "guard_on":
@@ -392,7 +394,7 @@ def serve(commands, events):
                     journal.event(client, action, port=routes.ports[client], choice=routes.choice(client), detail=detail)
                     name = app_names[client]
                     events.put(("state", routes.states(), f"{name} · {notice}"))
-                    if command != "launch" and (system.tun or any(rule["target"] == client for rule in system.rules)):
+                    if command != "launch" and (system.tun or system.core):
                         sync_system()
             except ProxyConflict as exc:
                 if command == "system_enable" and not data[1]:
@@ -663,6 +665,7 @@ class ProtectionDialog(tk.Toplevel):
         for row, (name, help_text) in enumerate((
             ("防直连", "阻止受保护程序直连外网。退出 Anti.Wall 后，Windows 规则仍然生效。"),
             ("锁定节点", "需管理员授权。仅放行专用代理和已识别的本机通信。退出工具后仍拦截，需取消勾选并应用才能解除。"),
+            ("共用组件", "按完整程序路径生效。Rider 等工具调用同一份 Codex 辅助程序也会受影响。新增版本后请按提示重新校验。"),
             ("自动接回", "仅用于从 Anti.Wall 启动的会话。更新后丢失代理时，等窗口稳定再请求正常关闭，最多等 2 分钟。"
                          "若提示保存或仍在托盘，请保存并完全退出应用。单开此项无法阻止临时走其他网络。"),
         )):
@@ -1265,9 +1268,9 @@ class Picker:
             previous = self.route_notice
             self.route_notice = ""
             if self.observed_proxies:
-                names = "、".join(f"{self.apps[c]['name']}（{proxy}）" for c, proxy in self.observed_proxies.items() if c in self.apps)
+                names = "、".join(f"{self.apps[c]['name']}（{alert.text}）" for c, alert in self.observed_proxies.items() if c in self.apps)
                 if names:
-                    self.route_notice = f"{names} 有连接走其他代理。如需切换，可在保存任务并退出应用后，从该行点「启动」。"
+                    self.route_notice = f"{names} · 检测到专用端口以外的连接，请在连接日志中核对实际代理链。"
             if (self.route_notice and self.route_notice != previous) or (previous and self.status.get() == previous):
                 self.status.set(self.route_notice)
             self.controls()

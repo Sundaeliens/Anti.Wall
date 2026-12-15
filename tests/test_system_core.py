@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,6 +27,25 @@ def rule(domain, target, kind="suffix", **options):
 
 @unittest.skipUnless(os.name == "nt", "Windows proxy")
 class RoutingPolicyTests(unittest.TestCase):
+    def test_system_apps_follow_explicit_rules_and_precede_default(self):
+        apps = {"codex": [r"C:\Tools\Code.exe"]}
+        rules = [rule("direct.test", "direct"), rule("deny.test", "reject", **{"global": True})]
+        for mode in ("rule", "global", "direct"):
+            lines, groups = _plan({"mode": mode, "domestic": True, "bypass": ["corp.test"]},
+                                  rules, {"codex": ("a", "b")}, {"a": "k"}, {"a": ["b"]}, system_apps=apps)
+            pos = lines.index(r"PROCESS-PATH,C:\Tools\Code.exe,跟随 Codex")
+            self.assertEqual(groups["跟随 Codex"], "k | b")
+            self.assertLess(lines.index("DOMAIN-SUFFIX,corp.test,DIRECT"), pos)
+            self.assertNotIn("DST-PORT,53,DIRECT", lines)
+            if mode != "direct":
+                self.assertLess(lines.index("DOMAIN-SUFFIX,deny.test,REJECT"), pos)
+            if mode == "rule":
+                self.assertLess(lines.index("DOMAIN-SUFFIX,direct.test,DIRECT"), pos)
+                self.assertLess(pos, lines.index("GEOSITE,CN,DIRECT"))
+            self.assertEqual(lines[-1], "MATCH,DIRECT" if mode == "direct" else "MATCH,REJECT")
+        missing, _ = _plan({"mode": "rule"}, [], {}, {}, {}, system_apps=apps)
+        self.assertIn(r"PROCESS-PATH,C:\Tools\Code.exe,REJECT", missing)
+
     def test_private_ranges_and_custom_bypass_precede_domain_rules(self):
         lines, _ = _plan({"mode": "rule", "domestic": True, "bypass": [
             "corp.test", "192.0.2.10", "2001:db8::42",
@@ -74,6 +94,82 @@ class SystemCoreTests(unittest.TestCase):
             conn.request("GET", "http://" + host + "/probe")
             response = conn.getresponse()
             return response.status, response.read().decode()
+
+    def test_late_created_runtime_uses_registered_node_only_in_expected_location(self):
+        # The proxy is up before either synthetic helper exists. Only loopback is used.
+        compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        if not compiler.is_file():
+            self.skipTest("requires .NET Framework compiler")
+        root = self.root.resolve()
+        runtime = root / "OpenAI/Codex/runtimes/cua_node"
+        source = root / "Probe.cs"
+        source.write_text("""
+using System;
+using System.IO;
+using System.Net.Sockets;
+class TestClient {
+    static void Main(string[] args) {
+        using (var sock = new TcpClient("127.0.0.1", int.Parse(args[0]))) {
+            var s = sock.GetStream();
+            var w = new StreamWriter(s, System.Text.Encoding.ASCII);
+            w.WriteLine("GET http://private-runtime.test/probe HTTP/1.1");
+            w.WriteLine("Host: private-runtime.test");
+            w.WriteLine("Connection: close");
+            w.WriteLine();
+            w.Flush();
+            Console.Write(new StreamReader(s).ReadToEnd());
+        }
+    }
+}
+""", encoding="ascii")
+        main = root / "app/ChatGPT.exe"
+        static = main.parent / "resources/cua_node/bin/node_repl.exe"
+        with patch.dict(os.environ, LOCALAPPDATA=str(root)):
+            self.core.configure(self.profiles, {"mode": "rule"}, [], self.choices,
+                                system_apps={"codex": [str(main), str(static)]})
+        for folder, expected in [(runtime / "0123456789abcdef", "app"),
+                                 (runtime / "9876543210FEDCBA", "app"),
+                                 (runtime / "other", "default"), (root / "Rider", "default")]:
+            exe = folder / "bin/node_repl.exe"
+            exe.parent.mkdir(parents=True)
+            subprocess.run([compiler, "/nologo", "/out:" + str(exe), source], check=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
+            reply = subprocess.check_output([exe, str(self.core.port)], timeout=6,
+                                            creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(reply.split(b"\r\n\r\n")[-1], expected.encode())
+
+    def test_process_fallback_on_system_listener_uses_app_node_and_logs_live_chain(self):
+        # Both upstreams are loopback HTTP markers. No TUN or Windows proxy changes.
+        apps = {"codex": [sys.executable]}
+        rules = [rule("blocked.test", "reject"), rule("manual.test", "system")]
+        self.core.configure(self.profiles, {"mode": "rule"}, rules, self.choices, system_apps=apps)
+        self.assertEqual(self.request("process.test"), (200, "app"))
+        self.assertEqual(self.request("blocked.test")[0], 502)
+        self.assertEqual(self.request("manual.test"), (200, "default"))
+        self.assertEqual(self.request(f"127.0.0.1:{self.nodes['other']['port']}"), (200, "other"))
+        curl = Path(os.environ["SystemRoot"]) / "System32/curl.exe"
+        if curl.is_file():
+            # A different process on the same listener and URL must keep the default.
+            data = subprocess.check_output(
+                [str(curl), "--disable", "--silent", "--fail", "--max-time", "3", "--noproxy", "",
+                 "--proxy", f"http://127.0.0.1:{self.core.port}", "http://process.test/probe"],
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+            self.assertEqual(data, b"default")
+        with closing(http.client.HTTPConnection("127.0.0.1", self.core.port, timeout=3)) as conn:
+            conn.set_tunnel("process.test", 443)
+            conn.connect()
+            deadline = time.monotonic() + 1
+            while not self.core.connection_snapshot() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIn(("process.test", "443", ["进程规则", "跟随 Codex", "two / same-name"]),
+                          self.core.connection_snapshot().values())
+            conn.request("GET", "/probe")
+            self.assertEqual(conn.getresponse().read(), b"app")
+        self.choices["codex"] = ("two", "other")
+        self.core.configure(self.profiles, {"mode": "global"}, [], self.choices, system_apps=apps)
+        self.assertEqual(self.request("process.test"), (200, "other"))
+        self.core.configure(self.profiles, {"mode": "global"}, [], self.choices, system_apps={})
+        self.assertEqual(self.request("process.test"), (200, "default"))
 
     def test_ordered_rules_global_exceptions_and_lan_bypass(self):
         self.rules = [

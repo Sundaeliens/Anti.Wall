@@ -2,11 +2,15 @@
 
 import json
 from pathlib import Path
+from time import monotonic
 
 from antigravity_clients import CLIENT_NAMES
 from antigravity_firewall import NodeLock, clear_guard, guard_matches, sync_guard
-from antigravity_guard_targets import guard_targets
+from antigravity_guard_targets import guard_targets, installed_helpers
 from antigravity_settings import atomic_write, configured_app_path
+
+
+_PATH_CHECK_SECONDS = 15
 
 
 class ClientProtection:
@@ -15,6 +19,7 @@ class ClientProtection:
         self.journal = journal
         self.status = {}
         self.locks = {}
+        self._path_checks = {}
         self.auto = set()
         for client in CLIENT_NAMES:
             try:
@@ -88,7 +93,13 @@ class ClientProtection:
             return
         # Record stronger intent before elevation. Never weaken a saved lock
         # or arm a new automatic restart until the requested policy succeeds.
-        if locked or not self.marker(client).exists():
+        try:
+            already_requested = self.requested(client)
+        except ValueError:
+            # A damaged marker already prevents launch. Keep it until a
+            # successful explicit reapply, unless upgrading to a lock.
+            already_requested = True
+        if locked or not already_requested:
             self._save(client, True, locked, reconnect and client in self.auto)
         self._apply(client, locked, process)
         self._save(client, True, locked, reconnect)
@@ -101,6 +112,7 @@ class ClientProtection:
             self._apply(client, flags["locked"], process)
 
     def _stop(self, client):
+        self._path_checks.pop(client, None)
         lock = self.locks.pop(client, None)
         if lock is not None:
             lock.close()
@@ -124,6 +136,7 @@ class ClientProtection:
             self._stop(client)
             self.failed(client, "节点锁未确认，请重试" if locked else "防直连校验失败", exc)
             raise
+        self._path_checks[client] = (monotonic() + _PATH_CHECK_SECONDS, paths)
         self.status[client] = ("节点锁已校验" if process else "已锁定，待开代理") if locked else f"上次校验 {len(paths)} 个程序"
         names = "、".join(sorted({path.name for path in paths}))
         self.journal.event(client, "节点锁已校验" if locked else "防直连规则已校验", detail=f"程序数={len(paths)}；{names}")
@@ -133,7 +146,8 @@ class ClientProtection:
         if lock is not None:
             try:
                 lock.bind(process)
-                self.status[client] = "节点锁已校验" if process else "已锁定，待开代理"
+                if client in self._path_checks:  # Binding a port cannot confirm new image paths.
+                    self.status[client] = "节点锁已校验" if process else "已锁定，待开代理"
             except Exception as exc:
                 self._stop(client)
                 self.failed(client, "节点锁未确认，请重试", exc)
@@ -153,7 +167,29 @@ class ClientProtection:
             self.status[client] = "节点锁异常，待校验"
             notify(client, "节点锁未能确认端口，已停止临时放行。请在防直连窗口重新校验。")
 
+        # Use the already verified installation, never launch PowerShell or
+        # elevate on a timer. A path change needs one explicit recheck.
+        now = monotonic()
+        for client, (deadline, paths) in list(self._path_checks.items()):
+            if now < deadline:
+                continue
+            main = paths[0]
+            try:
+                if not main.is_file() or main.resolve(strict=True) != main:
+                    reason = "原程序路径已失效"
+                elif set(installed_helpers(client, main)).difference(paths):
+                    reason = "新增辅助程序未受保护"
+                else:
+                    self._path_checks[client] = (now + _PATH_CHECK_SECONDS, paths)
+                    continue
+            except (OSError, ValueError, RuntimeError):
+                reason = "程序路径检查失败"
+            del self._path_checks[client]
+            self.status[client] = reason + "，待校验"
+            notify(client, reason + "。请在防直连窗口点「应用 / 校验」，成功后保存任务并重启客户端。")
+
     def close(self):
+        self._path_checks.clear()
         for client in list(self.locks):
             self._stop(client)
 

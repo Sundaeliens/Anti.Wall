@@ -105,12 +105,14 @@ class SystemOptions(tk.Toplevel):
         body.pack(fill="both", expand=True)
         ttk.Label(body, text="系统代理选项", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(body, text=f"Windows 系统代理端口为 127.0.0.1:{SYSTEM_PORT}，可与 TUN 分别开关。\n"
-                  "TUN 仅手动开启，与系统代理共用节点、模式和内网例外。",
+                  "TUN 仅手动开启，与系统代理共用节点、模式和内网例外。\n"
+                  "系统入口优先应用生效的域名规则，再按已开启应用的路径分流。\n"
+                  "直连模式仍保留应用分流。使用同一程序路径的其他工具也会受影响。",
                   style="Muted.TLabel").pack(anchor="w", pady=(4, 12))
         self.flags = {}
         for key, text in (("autostart", "登录 Windows 后启动 Anti.Wall 并收起至托盘"),
                           ("auto_enable", "启动 Anti.Wall 时开启系统代理（已有其他代理时跳过）"),
-                          ("domestic", "规则模式下，未匹配自定义规则的国内域名和国内 IP 直连")):
+                          ("domestic", "规则模式下，未匹配域名和应用规则的国内域名和国内 IP 直连")):
             var = tk.BooleanVar(self, value=state[key])
             self.flags[key] = var
             ttk.Checkbutton(body, text=text, variable=var).pack(anchor="w", pady=4)

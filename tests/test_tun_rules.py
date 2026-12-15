@@ -24,9 +24,50 @@ WORKER = r"C:\Users\Me\AppData\Local\OpenAI\Codex\bin\0123456789abcdef\codex.exe
 CLAUDE = r"C:\Users\Me\AppData\Roaming\Claude\claude-code\2.1.7\abcde1234567\claude.exe"
 DESKTOP = r"C:\Users\Me\AppData\Local\AnthropicClaude\app-1.2.3\Claude.exe"
 COMMA = r"D:\My (files),REJECT\app+1.exe"
+RUNTIME = r"C:\Users\Me\AppData\Local\OpenAI\Codex\runtimes\cua_node\0123456789abcdef\bin"
 
 
 class ProcessRuleTests(unittest.TestCase):
+    def test_private_cua_hash_boundary_and_first_run(self):
+        for suffix in [r"node_repl.exe", r"node.exe",
+                       r"node_modules\@oai\sky\bin\windows\codex-computer-use.exe",
+                       r"node_modules\@oai\sky\bin\windows\swift\x64\codex-computer-use-swift.exe"]:
+            current = RUNTIME + "\\" + suffix
+            future = current.replace("0123456789abcdef", "9876543210FEDCBA")
+            with self.subTest(suffix=suffix), patch.dict(os.environ, LOCALAPPDATA=r"C:\Users\Me\AppData\Local"):
+                rule, = process_rules({"codex": [current, future]}, direct)
+                kind, pattern, target = rule.split(",")
+                self.assertEqual((kind, target), ("PROCESS-PATH-REGEX", "DIRECT"))
+                self.assertRegex(future, pattern)
+                for bad in ("latest", "0123456789abcde", "0"*17, "z"*16, r"dir\extra"):
+                    self.assertNotRegex(current.replace("0123456789abcdef", bad), pattern)
+                self.assertNotRegex(current.replace("Me", "Others"), pattern)
+                self.assertNotRegex(current.replace("cua_node", "other"), pattern)
+                self.assertNotRegex(current + ".bak.exe", pattern)
+                static = PACKAGE.rsplit("\\", 1)[0] + "\\resources\\cua_node\\bin\\" + suffix
+                cold = process_rules({"codex": [PACKAGE, static]}, direct)
+                self.assertIn(rule, cold)
+                self.assertEqual(process_rules({"codex": [PACKAGE, static, current]}, direct), cold)
+                with self.assertRaisesRegex(ValueError, "重叠"):
+                    process_rules({"codex": [PACKAGE, static], "app-other": [future]}, direct)
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths")
+    def test_system_skips_conflicts_without_dropping_other_apps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            x, y = base / "X.exe", base / "Y.exe"
+            x.touch()
+            y.touch()
+            routes = Mock()
+            files = {"app-1": x, "app-2": y, "app-3": x, "app-4": None}
+            routes.states.return_value = {client: {"enabled": True} for client in files}
+            routes.app_path.side_effect = files.__getitem__
+            error = Mock()
+            self.assertEqual(collect_process_paths(routes, on_error=error), {"app-2": [str(y)]})
+            self.assertEqual({a.args[0] for a in error.call_args_list}, {"app-1", "app-3", "app-4"})
+            with self.assertRaises(ValueError):
+                collect_process_paths(routes)
+
     def test_version_matches_only_the_install_and_private_worker(self):
         paths = {"codex": [PACKAGE, WORKER], "claude": [CLAUDE, DESKTOP]}
         rules = process_rules(paths, direct)
@@ -106,7 +147,7 @@ class ProcessRuleCoreTests(unittest.TestCase):
         folder = Path(__file__).resolve().parents[1] / "Antigravity便携版/core"
         if not (folder / "mihomo.exe").is_file():
             self.skipTest("requires portable core")
-        rules = process_rules({"codex": [PACKAGE, WORKER], "claude": [CLAUDE, DESKTOP],
+        rules = process_rules({"codex": [PACKAGE, WORKER, RUNTIME + r"\node_repl.exe"], "claude": [CLAUDE, DESKTOP],
                                "app-a": [COMMA]}, direct)
         with tempfile.TemporaryDirectory() as temp:
             subprocess.run([str(folder / "mihomo.exe"), "-d", temp, "-t", "-f", "-"],

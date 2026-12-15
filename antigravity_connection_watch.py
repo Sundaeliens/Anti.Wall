@@ -9,12 +9,18 @@ import os
 from pathlib import Path
 import socket
 import time
+from typing import NamedTuple
 
 from antigravity_clients import _GUI_NAMES, _PACKAGES
 
 
 _CLASH_IMAGES = {"verge-mihomo.exe", "verge-mihomo-alpha.exe", "mihomo.exe", "clash.exe",
                  "clash-meta.exe", "clash-win64.exe"}
+
+
+class RouteAlert(NamedTuple):
+    text: str
+    check_only: bool = False
 
 
 def _store_alias(client, path):
@@ -215,7 +221,21 @@ class ConnectionWatch:
         self._error = ""
         self._next_poll = 0.0
         self.other_proxies = {}
+        self.public_tcp = set()
         self.connected = set()
+
+    def alerts(self, *, tun_active):
+        # A public socket peer alone cannot identify the outbound node of a TUN flow.
+        public = RouteAlert("公网 TCP·TUN 待核", True) if tun_active else RouteAlert("发现公网 TCP")
+        result = dict.fromkeys(self.public_tcp, public)
+        for client, peer in self.other_proxies.items():
+            if peer == "系统入口":
+                # The shared listener can still select this app's own node.
+                if client not in self.public_tcp:
+                    result[client] = RouteAlert("系统入口·待核", True)
+            else:
+                result[client] = RouteAlert("其他代理 + 公网" if client in self.public_tcp else peer)
+        return result
 
     def track(self, client, popen):
         if popen is not None:
@@ -226,6 +246,7 @@ class ConnectionWatch:
         now = time.monotonic()
         active = ports if active_paths is None else active_paths.keys() & ports.keys()
         self.connected.intersection_update(active)
+        self.public_tcp.intersection_update(active)
         self.other_proxies = {c: value for c, value in self.other_proxies.items() if c in active}
         if (not active_paths and not self._known and not self._roots) or now < self._next_poll:
             return
@@ -236,6 +257,7 @@ class ConnectionWatch:
             self._sample(journal, ports, active_paths, core_pids)
         except Exception as exc:
             self.other_proxies.clear()
+            self.public_tcp.clear()
             self.connected.clear()
             # Observability is optional; API/access failures must not break the proxy worker.
             code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or ""
@@ -323,15 +345,17 @@ class ConnectionWatch:
             journal.event(client, "检测到独立启动的客户端进程", detail=f"PID={pid}；已按安装路径恢复监测")
         current = set()
         other_proxies = {}
+        public_tcp = set()
         connected = set()
         for pid, address, port in sorted(sockets, key=lambda s: (s[0], str(s[1]), s[2])):
             client, born = owners[pid]
             proxy_port = ports.get(client)
             peer = peer_pids.get((pid, address, port))
             other = None
+            public = False
+            active = active_paths is None or client in active_paths
             if address.is_loopback:
                 image = rows.get(peer, (None, ""))[1].lower()
-                active = active_paths is None or client in active_paths
                 own_endpoint = port == proxy_port and str(address) == "127.0.0.1"
                 expected = expected_pids.get(client)
                 own_peer = (peer is not None and expected == peer if core_pids is not None
@@ -346,8 +370,18 @@ class ConnectionWatch:
                 else:
                     continue  # Unverified private port, incomplete handshake or ordinary IPC.
                 if other and active:
-                    other_proxies.setdefault(client, f"{other} :{port}")
-            key = (client, born, pid, address, port, other)
+                    # Use the listener's verified owner. A familiar port number alone
+                    # does not establish that this instance will apply its process rules.
+                    label = "系统入口" if peer == expected_pids.get("system") else f"{other} :{port}"
+                    if other_proxies.setdefault(client, label) != label:
+                        other_proxies[client] = "多个本地代理"
+            else:
+                public = (address.is_global and not address.is_multicast
+                          and not (address.version == 6 and address.is_site_local))
+                if public and active:
+                    public_tcp.add(client)
+            expected_port = proxy_port if active else None
+            key = (client, born, pid, address, port, other, expected_port)
             if key not in self._seen:
                 host = f"[{address}]" if address.version == 6 else str(address)
                 detail = f"进程={rows[pid][1]} PID={pid} 对端={host}:{port}"
@@ -358,12 +392,18 @@ class ConnectionWatch:
                     action = "进程连接专用端口"
                 else:
                     action = "观察到非回环 TCP"
-                    detail += "（套接字对端非专用端口，可能经过系统网络转发）"
-                if not journal.event(client, action, port=proxy_port, detail=detail):
+                    detail += "（公网对端，可能经过系统网络转发，实际出口待核）" if public else "（局域网或特殊地址）"
+                own = address.is_loopback and not other
+                if not own and expected_port is not None:
+                    detail += f"；期望专用端口=127.0.0.1:{expected_port}"
+                if not journal.event(client, action, port=port if own else None, detail=detail):
                     continue
             current.add(key)
         for client in self.other_proxies.keys() - other_proxies.keys():
             journal.event(client, "当前未再观察到其他本地代理连接")
+        for client in self.public_tcp - public_tcp:
+            journal.event(client, "当前未再观察到公网 TCP 连接")
         self.other_proxies = other_proxies
+        self.public_tcp = public_tcp
         self.connected = connected
         self._seen = current

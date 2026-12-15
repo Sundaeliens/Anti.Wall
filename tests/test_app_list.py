@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from antigravity_app_list import AppEditor, AppList, _icon_pixels
 from antigravity_clients import default_client_path
+from antigravity_connection_watch import RouteAlert
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Store application aliases")
@@ -54,6 +55,11 @@ class AppListUiTests(unittest.TestCase):
         view = listing.canvas.yview()
         listing.render(apps, states, "app-7", observed={"app-7": "Clash :7897"})
         self.assertIn("Clash", row.status["text"])
+        for alert in (RouteAlert("其他代理 + 公网"), RouteAlert("Anti.Wall :17896"),
+                      RouteAlert("发现公网 TCP"), RouteAlert("公网 TCP·TUN 待核", True)):
+            listing.render(apps, states, "app-7", observed={"app-7": alert})
+            self.assertIn(alert.text, row.status["text"])
+            self.assertEqual(row.status["fg"], "#9b5312" if alert.check_only else "#b42318")
         self.assertIs(listing.rows["app-7"], row)
         self.assertEqual(listing.canvas.yview(), view)
         self.assertEqual(row.node["text"], "node")

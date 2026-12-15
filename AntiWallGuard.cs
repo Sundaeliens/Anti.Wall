@@ -101,6 +101,23 @@ internal static class AntiWallGuard
         public void Dispose() { foreach(var p in objects) Marshal.FreeHGlobal(p); }
     }
 
+    // Validate both packaged and cached CUA images independently of the UI.
+    // Restrict every suffix, including node.exe, to this private runtime.
+    static readonly string[] CuaFiles = {
+        @"node.exe", @"node_repl.exe",
+        @"node_modules\@oai\cua\bin\windows\codex-computer-use.exe",
+        @"node_modules\@oai\cua\bin\windows\x64\codex-computer-use.exe",
+        @"node_modules\@oai\sky\bin\windows\codex-computer-use.exe",
+        @"node_modules\@oai\sky\bin\windows\swift\x64\codex-computer-use-swift.exe"
+    };
+    static bool CachedCodexImage(string local, string path) {
+        string root=Path.Combine(local,@"OpenAI\Codex");
+        if (Regex.IsMatch(path,"^"+Regex.Escape(Path.Combine(root,"bin"))+
+            @"\\[a-f0-9]{16}\\(?:codex|codex-command-runner|codex-code-mode-host)\.exe$",RegexOptions.IgnoreCase)) return true;
+        var runtime=Regex.Match(path,"^"+Regex.Escape(Path.Combine(root,@"runtimes\cua_node"))+
+            @"\\[a-f0-9]{16}\\bin\\(.+)$",RegexOptions.IgnoreCase);
+        return runtime.Success && CuaFiles.Contains(runtime.Groups[1].Value,StringComparer.OrdinalIgnoreCase);
+    }
     static string[] ValidPaths(string client, string[] paths) {
         if (paths.Length==0 || paths.Length>160) throw new ArgumentException("image count");
         foreach (string p in paths) {
@@ -125,20 +142,17 @@ internal static class AntiWallGuard
              (client=="codex" && (main=="chatgpt.exe" || main=="codex.exe") && Regex.IsMatch(packageParent.Name,@"^OpenAI\.Codex_[\w.-]+__2p2nqsd0c76g0$",RegexOptions.IgnoreCase)));
         if ((!standalone && !package) || (!File.Exists(Path.Combine(root,@"resources\app.asar")) &&
             !Directory.Exists(Path.Combine(root,@"resources\app")))) throw new ArgumentException("unknown desktop layout");
-        string[] privateFiles=client=="antigravity" ? new[]{@"resources\bin\language_server.exe"} :
+        string[] privateFiles=client=="antigravity" ? new[]{@"resources\bin\language_server.exe",@"resources\bin\agy-desktop-helper.exe"} :
             client=="claude" ? new[]{@"resources\claude-ssh-broker.exe",@"resources\claude-ssh-proxy.exe",
                 @"resources\cowork-svc.exe",@"resources\chrome-native-host.exe",@"resources\app.asar.unpacked\resources\github-mcp\github-mcp-server.exe"} :
             new[]{@"codex.exe",@"chrome_proxy.exe",@"resources\codex.exe",@"resources\codex-command-runner.exe",@"resources\codex-code-mode-host.exe",
-                @"resources\cua_node\bin\node.exe",@"resources\cua_node\bin\node_repl.exe",
-                @"resources\cua_node\bin\node_modules\@oai\cua\bin\windows\codex-computer-use.exe",
-                @"resources\cua_node\bin\node_modules\@oai\cua\bin\windows\x64\codex-computer-use.exe",
-                @"resources\cua_node\bin\node_modules\@oai\sky\bin\windows\swift\x64\codex-computer-use-swift.exe",
                 @"resources\plugins\openai-bundled\plugins\chrome\extension-host\windows\x64\extension-host.exe"};
         var allowed=new HashSet<string>(privateFiles.Select(p=>Path.Combine(root,p)),StringComparer.OrdinalIgnoreCase);
+        if (client=="codex")
+            foreach (var suffix in CuaFiles) allowed.Add(Path.Combine(root,@"resources\cua_node\bin",suffix));
         foreach (string p in paths.Skip(1)) {
             if (allowed.Contains(p)) continue;
-            bool cached=client=="codex" && Regex.IsMatch(p,"^"+Regex.Escape(Path.Combine(local,@"OpenAI\Codex\bin"))+
-                @"\\[a-f0-9]{16}\\(?:codex|codex-command-runner|codex-code-mode-host)\.exe$",RegexOptions.IgnoreCase);
+            bool cached=client=="codex" && CachedCodexImage(local,p);
             if (client=="claude") {
                 var caches=new[]{Path.Combine(roaming,@"Claude\claude-code"),
                     Path.Combine(local,@"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code")};

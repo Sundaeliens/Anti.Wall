@@ -175,7 +175,13 @@ class SystemProxy:
         active = [r for r in rules if r["enabled"] and
                   (r["follow_off"] or r["target"] not in states or states[r["target"]]["enabled"])]
         if processes is None:
-            core.configure(self.routes.profiles, settings, active, choices)
+            from antigravity_tun_rules import collect_process_paths
+
+            def skipped(client, message):
+                self.journal.event(client, "系统代理未启用该应用的进程分流", port=SYSTEM_PORT, detail=message)
+
+            apps = collect_process_paths(self.routes, on_error=skipped)
+            core.configure(self.routes.profiles, settings, active, choices, system_apps=apps)
         else:
             core.configure(self.routes.profiles, settings, active, choices, tun_apps=processes)
 

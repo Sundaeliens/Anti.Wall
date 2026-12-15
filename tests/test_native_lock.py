@@ -130,7 +130,17 @@ class Probe {
     }
     static int Main(string[] args) {
         try {
-            if (args[0] == "rules") CheckRules(bool.Parse(args[1]), int.Parse(args[2]));
+            const BindingFlags hiddenStatic=BindingFlags.Static|BindingFlags.NonPublic;
+            if (args[0] == "cache") {
+                var match=typeof(AntiWallGuard).GetMethod("CachedCodexImage", hiddenStatic);
+                foreach (string path in args.Skip(3))
+                    Require((bool)match.Invoke(null,new object[]{args[1],path})==bool.Parse(args[2]),"cache boundary");
+            }
+            else if (args[0] == "validate") {
+                var check=typeof(AntiWallGuard).GetMethod("ValidPaths", hiddenStatic);
+                check.Invoke(null,new object[]{args[1],args.Skip(2).ToArray()});
+            }
+            else if (args[0] == "rules") CheckRules(bool.Parse(args[1]), int.Parse(args[2]));
             else CheckListeners(args[0] == "core", int.Parse(args[1]));
             return 0;
         } catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
@@ -169,6 +179,30 @@ class NativeLockTests(unittest.TestCase):
 
     def test_ordinary_mode_preserves_loopback_exclusions(self):
         self.probe(self.client, "rules", "false", "0")
+
+    def test_native_codex_cache_allowlist_matches_python(self):
+        from antigravity_guard_targets import _CUA_FILES
+        root = self.client.parent
+        cache = root / "OpenAI/Codex/runtimes/cua_node"
+        folder = cache / "1234567890aBCDEF/bin"
+        self.probe(self.client, "cache", str(root), "true", *(str(folder / name) for name in _CUA_FILES))
+        self.probe(self.client, "cache", str(root), "false", str(folder / "other/node_repl.exe"),
+                   str(cache / "latest/bin/node.exe"), str(cache / "0a1b2c3d4e5f67890/bin/node.exe"),
+                   str(folder / "pwsh.exe"), str(root / "Rider/node_repl.exe"),
+                   str(folder / "node_modules/@oai/sky/bin/windows/other.exe"))
+
+    def test_native_desktop_helpers_are_accepted_without_opening_wfp(self):
+        from antigravity_guard_targets import guard_targets, _HELPERS
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LOCALAPPDATA=folder, APPDATA=folder):
+            for client, rels in _HELPERS.items():
+                root = Path(folder).resolve() / client
+                main = root / (client + ".exe")
+                for name in (*rels, "resources/app.asar", main.name):
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                self.probe(self.client, "validate", client, *map(str, guard_targets(client, main)))
 
     def test_listener_identity_and_shared_port_conflicts(self):
         # The parent owns one loopback socket. The fixture shares that port

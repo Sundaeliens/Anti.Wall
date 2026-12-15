@@ -16,6 +16,7 @@ import tkinter as tk
 from tkinter import filedialog, font, ttk
 
 from antigravity_brand import ICON_PATH
+from antigravity_connection_watch import RouteAlert
 
 
 INK = "#12345a"
@@ -241,6 +242,8 @@ class _AppRow(tk.Frame):
             status, color = "◌ 正在开启", MUTED
         elif not enabled:
             status, color = "● 未开启", "#718195"
+        elif isinstance(observed, RouteAlert):
+            status, color = f"● {observed.text}", "#9b5312" if observed.check_only else "#b42318"
         elif observed == "connected":
             status, color = "● 已连接", "#11744d"
         elif observed:

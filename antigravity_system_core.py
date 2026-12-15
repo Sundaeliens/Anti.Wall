@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from antigravity_clients import CLIENT_NAMES
 from antigravity_node_core import DedicatedCore
+from antigravity_tun_rules import process_rules
 
 
 SYSTEM_PORT = 17896
@@ -49,10 +50,10 @@ def _bypass_rules(extra):
             yield f"{kind},{network},DIRECT,no-resolve"
 
 
-def _plan(settings, rules, choices, keys, catalog, *, tun_apps=None, internal_image=None):
+def _plan(settings, rules, choices, keys, catalog, *, system_apps=None, tun_apps=None, internal_image=None):
     """Compile the policy into Mihomo rules and independent per-target selectors."""
     mode = settings["mode"]
-    if mode == "direct" and tun_apps is None:
+    if mode == "direct" and tun_apps is None and not system_apps:
         return ["MATCH,DIRECT"], {}
     if mode not in ("rule", "global", "direct"):
         raise ValueError("请选择规则、全局或直连模式。")
@@ -70,7 +71,6 @@ def _plan(settings, rules, choices, keys, catalog, *, tun_apps=None, internal_im
 
     lines = list(_bypass_rules(settings.get("bypass", ())))
     if tun_apps is not None:
-        from antigravity_tun_rules import process_rules
         # The unprivileged per-app and system cores must reach their upstream
         # endpoints without being sent through the default node a second time.
         if internal_image:
@@ -78,9 +78,10 @@ def _plan(settings, rules, choices, keys, catalog, *, tun_apps=None, internal_im
             lines.insert(0, f"PROCESS-PATH-REGEX,(?i)^{literal}$,DIRECT")
         lines.append("DST-PORT,53,DIRECT")
         lines.extend(process_rules(tun_apps, select))
-        if mode == "direct":
-            return lines + ["MATCH,DIRECT"], selectors
-    default = select("system", "REJECT")
+    if mode == "direct":
+        rules, default = (), "DIRECT"
+    else:
+        default = select("system", "REJECT")
     for rule in rules:
         if not rule.get("enabled", True) or (mode == "global" and not rule.get("global")):
             continue
@@ -92,6 +93,10 @@ def _plan(settings, rules, choices, keys, catalog, *, tun_apps=None, internal_im
         if route is None:
             route = select(target, "REJECT" if rule.get("fail_closed", True) else default)
         lines.append(f"{kind},{_domain(rule['domain'])},{route}")
+    if system_apps:
+        # A helper can use the Windows proxy instead of its dedicated listener.
+        # Keep explicit system-domain decisions ahead of this process fallback.
+        lines.extend(process_rules(system_apps, select))
     if mode == "rule" and settings.get("domestic"):
         # Do not resolve every unmatched hostname through the local DNS server.
         lines.extend(("GEOSITE,CN,DIRECT", "GEOIP,CN,DIRECT,no-resolve"))
@@ -100,7 +105,7 @@ def _plan(settings, rules, choices, keys, catalog, *, tun_apps=None, internal_im
 
 
 class SystemCore(DedicatedCore):
-    """Routes never depend on whether an application's own port is listening."""
+    """Route matching traffic through independent selectors on the system listener."""
 
     def __init__(self, *, profiles, port=SYSTEM_PORT):
         super().__init__(profiles=profiles, port=port, client="system")
@@ -111,6 +116,7 @@ class SystemCore(DedicatedCore):
         # The dedicated listener pins its group and bypasses rules. This one
         # must always evaluate rules, even when the UI mode says "global".
         del config["listeners"][0]["proxy"]
+        config["find-process-mode"] = "strict"
         config["profile"] = {"store-selected": False}
         config["geo-auto-update"] = False
         # A damaged local database must not trigger Mihomo's automatic download.
@@ -144,6 +150,8 @@ class SystemCore(DedicatedCore):
         # Use the rule recorded on that live connection, even after a switch.
         # Never include arbitrary rule text, URL paths or request headers.
         kind = row.get("rule")
+        if str(kind).lower().startswith("process"):
+            return ["进程规则"]
         if kind in ("Domain", "DomainSuffix"):
             try:
                 host = _domain(row.get("rulePayload"))
@@ -168,7 +176,7 @@ class SystemCore(DedicatedCore):
                 if self._request("GET", path)["now"] != node:
                     raise RuntimeError("系统代理节点选择未生效。")
 
-    def configure(self, profiles, settings, rules, choices, *, tun_apps=None, internal_image=None):
+    def configure(self, profiles, settings, rules, choices, *, system_apps=None, tun_apps=None, internal_image=None):
         """Commit only after verification. A node-only switch preserves tunnels."""
         profiles = dict(profiles)
         files = self._snapshots(profiles)
@@ -183,7 +191,7 @@ class SystemCore(DedicatedCore):
                 catalog = preview.catalog()
         else:
             catalog = {}
-        lines, selectors = _plan(settings, rules, choices, keys, catalog,
+        lines, selectors = _plan(settings, rules, choices, keys, catalog, system_apps=system_apps,
                                  tun_apps=tun_apps, internal_image=internal_image)
         if settings["mode"] == "rule" and settings.get("domestic"):
             self._prepare_geo()
