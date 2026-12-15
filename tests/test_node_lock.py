@@ -171,12 +171,14 @@ class NodeLockTests(unittest.TestCase):
             if not core.app:
                 return
             self.assertEqual(active[APP], (IMAGE, 17897, 800))
-            prepare(APP)
+            self.assertTrue(prepare(APP))
             core.selected.return_value = ("subscription", "wrong")
             with self.assertRaises(RuntimeError):
                 prepare(APP)
             verified.append(True)
+            core.selected.return_value = choice
             commands.put(("close", None))
+            self.assertFalse(prepare(APP))
 
         auto.return_value.poll.side_effect = poll
         commands, events = Queue(), Queue()

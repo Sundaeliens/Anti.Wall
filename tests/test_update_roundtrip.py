@@ -22,6 +22,8 @@ using System.Windows.Forms;
 class Client {
     delegate IntPtr Handler(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     static Handler proc = Handle;
+    static IntPtr window;
+    static string ready;
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     struct WNDCLASS {
         public uint style;
@@ -37,12 +39,20 @@ class Client {
         int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
     [DllImport("user32", CharSet=CharSet.Unicode)]
     static extern IntPtr DefWindowProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32")]
+    static extern bool DestroyWindow(IntPtr hwnd);
     static IntPtr Handle(IntPtr hwnd, uint msg, IntPtr w, IntPtr l) {
-        if (msg == 0x10) Environment.Exit(0); // Only a WM_CLOSE is a successful update exit.
+        if (msg == 0x10) Environment.Exit(ready == null ? 0 : 7); // Never close the splash.
         return DefWindowProc(hwnd, msg, w, l);
+    }
+    static IntPtr ShowWindow(WNDCLASS wc) {
+        // No activation, no taskbar button, visible to EnumWindows but entirely offscreen.
+        return CreateWindowEx(0x08000080, wc.name, "Antigravity", unchecked((int)0x90000000),
+                -30000, -30000, 800, 500, IntPtr.Zero, IntPtr.Zero, wc.instance, IntPtr.Zero);
     }
     static int Main(string[] args) {
         if (args.Length != 1) return 1;
+        if (args[0] == "--import") return Console.ReadLine() == "stop" ? 0 : 8;
         if (args[0] != "--updated") {
             return args[0] == "--proxy-server=" + Environment.GetEnvironmentVariable("HTTPS_PROXY")
                 && Console.ReadLine() == "stop" ? 0 : 2;
@@ -52,10 +62,20 @@ class Client {
         wc.name = "Chrome_WidgetWin_1";
         wc.instance = Marshal.GetHINSTANCE(typeof(Client).Module);
         if (RegisterClass(ref wc) == 0) return 3;
-        // No activation, no taskbar button, visible to EnumWindows but entirely offscreen.
-        if (CreateWindowEx(0x08000080, wc.name, "", unchecked((int)0x90000000),
-                -30000, -30000, 2, 2, IntPtr.Zero, IntPtr.Zero, wc.instance, IntPtr.Zero) == IntPtr.Zero)
-            return 4;
+        ready = Environment.GetEnvironmentVariable("AW_TEST_READY_FILE");
+        window = ShowWindow(wc);
+        if (window == IntPtr.Zero) return 4;
+        Timer swap = new Timer();
+        swap.Interval = 40;
+        swap.Tick += delegate {
+            if (!System.IO.File.Exists(ready)) return;
+            swap.Stop();
+            if (!DestroyWindow(window)) Environment.Exit(9);
+            ready = null;
+            window = ShowWindow(wc);
+            if (window == IntPtr.Zero) Environment.Exit(4);
+        };
+        if (ready != null) swap.Start();
         Timer timeout = new Timer();
         timeout.Interval = 8000;
         timeout.Tick += delegate { Environment.Exit(5); };
@@ -70,6 +90,12 @@ class Client {
 @unittest.skipUnless(os.name == "nt", "Windows desktop integration")
 class UpdateRoundtrip(unittest.TestCase):
     def test_only_the_throwaway_client_is_restarted(self):
+        self.run_roundtrip(splash=False)
+
+    def test_startup_window_replaced_with_same_image_import_helper(self):
+        self.run_roundtrip(splash=True)
+
+    def run_roundtrip(self, splash):
         compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         if not compiler.is_file():
             self.skipTest("Requires .NET Framework csc.exe")
@@ -109,16 +135,65 @@ class UpdateRoundtrip(unittest.TestCase):
             launch(key)
             stop(launched[0])
             self.assertEqual(launched[0].returncode, 0)
-            updated = start([str(path), "--updated"])
-            end = time.monotonic() + 7
-            while len(launched) == 1 and time.monotonic() < end:
+            env = os.environ.copy()
+            env.pop("AW_TEST_READY_FILE", None)
+            if splash:
+                # A changed image also matches the helper's path and fingerprint.
+                # Its --import flag, not an unchanged file, must exclude it.
+                previous = path.stat().st_mtime_ns
+                os.utime(path, ns=(previous, previous + 2_000_000_000))
+                self.assertNotEqual(path.stat().st_mtime_ns, previous)
+                helper = start([str(path), "--import"])
+                ready = path.with_suffix(".ready")
+                env["AW_TEST_READY_FILE"] = str(ready)
+            updated = start([str(path), "--updated"], env=env)
+            born = worker._api.born(int(updated._handle))
+            clock = scope.enter_context(patch.object(reconnect, "_now"))
+            close = scope.enter_context(patch.object(worker._api, "request_close", wraps=worker._api.request_close))
+
+            def poll(age):
+                clock.return_value = born + age * reconnect._SECOND
                 worker.poll(route, checks.append, launch, lambda c, msg: events.append(msg))
+
+            def wait_for_window(previous=0):
+                until = time.monotonic() + 2
+                while time.monotonic() < until:
+                    self.assertIsNone(updated.poll(), events)
+                    hwnd = worker._api.main_window(updated.pid)
+                    if hwnd and hwnd != previous:
+                        return hwnd
+                    time.sleep(.03)
+                self.fail("Fixture window did not appear")
+
+            window = wait_for_window()
+            if splash:
+                poll(4)
+                poll(7)
+                close.assert_not_called()
+                ready.touch()
+                window = wait_for_window(window)
+                poll(8)
+                poll(9)
+                close.assert_not_called()
+                self.assertIsNone(updated.poll(), events)
+            age = 10
+            end = time.monotonic() + 3
+            while len(launched) == 1 and time.monotonic() < end:
+                poll(age)
+                age = min(18, age + 1)
                 time.sleep(0.05)
             self.assertEqual(len(launched), 2, (events, updated.poll()))
             self.assertEqual(updated.wait(timeout=1), 0)
+            close.assert_called_once()
+            target = close.call_args.args[0]
+            self.assertEqual((target.pid, target.window), (updated.pid, window))
             self.assertEqual(checks, [key, key])
-            self.assertIn("已请求正常关闭", events[0])
+            self.assertTrue(any("已请求正常关闭" in msg for msg in events), events)
             self.assertIn("重新启动", events[-1])
+            if splash:
+                self.assertIsNone(helper.poll())
+                stop(helper)
+                self.assertEqual(helper.returncode, 0)
             self.assertIs(worker._tracked[key].process, launched[-1])
             args = worker._api.arguments(int(launched[-1]._handle))
             self.assertEqual(args, [f"--proxy-server=http://127.0.0.1:{port}"])

@@ -9,7 +9,7 @@ import sys
 import unittest
 from unittest.mock import Mock, call, patch
 
-from antigravity_clients import _PACKAGES
+from antigravity_clients import ClientStillRunning, _PACKAGES
 from antigravity_connection_watch import _bind
 from antigravity_reconnect import (AutoReconnect, _Adopted, _Launch, _Replacement, _SECOND,
                                    _Windows, _fingerprint, _now, _same_install)
@@ -37,6 +37,12 @@ class RecoveryTests(unittest.TestCase):
     def poll(self):
         self.worker.poll(self.active, self.handlers.prepare, self.handlers.launch, self.handlers.notify)
 
+    def stable_window(self):
+        self.now.return_value = self.target.born + 8 * _SECOND
+        self.poll()
+        self.now.return_value += 2 * _SECOND
+        self.poll()
+
     def test_live_and_normal_exit_never_start_or_close_anything(self):
         self.old.poll.return_value = None
         self.poll()
@@ -59,7 +65,7 @@ class RecoveryTests(unittest.TestCase):
         self.api.replacement.assert_not_called()
 
     def test_close_once_wait_for_actual_exit_and_recheck_before_launch(self):
-        self.poll()
+        self.stable_window()
         self.worker.track("antigravity", self.old, sys.executable)
         self.poll()
         self.api.request_close.assert_called_once_with(self.target)
@@ -72,15 +78,19 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.handlers.prepare.call_args_list, [call("antigravity")] * 2)
 
     def test_disabled_after_close_cancels_relaunch(self):
-        self.poll()
+        self.stable_window()
+        self.api.request_close.assert_called_once()
         self.active.clear()
         self.api.gone.return_value = True
         self.poll()
         self.handlers.launch.assert_not_called()
 
     def test_no_repeat_or_forced_close_when_window_stays_open(self):
-        self.poll()
+        self.stable_window()
         self.now.return_value += 21 * _SECOND
+        self.poll()
+        self.assertEqual(self.worker.progress(), {"antigravity": "请完全退出应用"})
+        self.now.return_value += 100 * _SECOND
         self.poll()
         self.api.gone.return_value = True
         self.poll()
@@ -88,14 +98,120 @@ class RecoveryTests(unittest.TestCase):
         self.handlers.launch.assert_not_called()
         self.assertFalse(self.worker._tracked)
 
+    def test_hub_loading_and_delayed_exit_at_observed_times(self):
+        # In the actual update the first WM_CLOSE was sent at age 4s.
+        # The Hub loaded again around 8s, and shutdown took until age 48s.
+        for age in (4, 6, 8, 9):
+            self.now.return_value = self.target.born + age * _SECOND
+            self.poll()
+            self.assertEqual(self.worker.progress()["antigravity"], "等待窗口就绪")
+            self.api.request_close.assert_not_called()
+        self.now.return_value += _SECOND
+        self.poll()
+        self.assertEqual(self.worker.progress()["antigravity"], "等待应用退出")
+        for age in (20, 31, 46):
+            self.now.return_value = self.target.born + age * _SECOND
+            self.poll()
+        reminders = [msg for _, msg in (c.args for c in self.handlers.notify.call_args_list) if "保存工作" in msg]
+        self.assertEqual(len(reminders), 1)
+        self.handlers.launch.assert_not_called()
+        self.api.gone.return_value = True
+        self.now.return_value += 2 * _SECOND
+        self.poll()
+        self.api.request_close.assert_called_once_with(self.target)
+        self.handlers.launch.assert_called_once()
+        self.assertFalse(self.worker.progress())
+
+    def test_dialog_or_changing_window_resets_stability(self):
+        for age, hwnd in ((8, 7), (10, 0), (12, 7), (14, 8), (15, 8)):
+            self.now.return_value = self.target.born + age * _SECOND
+            self.api.replacement.return_value = _Replacement(42, self.target.born, hwnd, False)
+            self.poll()
+            self.api.request_close.assert_not_called()
+        self.now.return_value += _SECOND
+        self.poll()
+        self.api.request_close.assert_called_once_with(self.api.replacement.return_value)
+
+    def test_queued_commands_defer_close_and_relaunch(self):
+        self.handlers.prepare.return_value = False
+        self.stable_window()
+        self.api.request_close.assert_not_called()
+        self.handlers.prepare.return_value = True
+        self.poll()
+        self.api.request_close.assert_called_once()
+        self.api.gone.return_value = True
+        self.handlers.prepare.return_value = False
+        self.poll()
+        self.active.clear()
+        self.poll()
+        self.handlers.launch.assert_not_called()
+
+    def test_changed_process_is_not_closed(self):
+        self.poll()
+        self.api.replacement.return_value = _Replacement(42, self.target.born + _SECOND, 7, False)
+        self.stable_window()
+        self.api.request_close.assert_not_called()
+        self.assertFalse(self.worker._tracked)
+
+    def test_user_exit_during_startup_cancels_before_sending_close(self):
+        self.poll()
+        self.api.gone.return_value = True
+        self.api.replacement.return_value = None
+        self.poll()
+        self.assertFalse(self.worker.progress())
+        self.api.request_close.assert_not_called()
+        self.handlers.launch.assert_not_called()
+
+    def test_temporary_helper_blocks_only_pre_launch_then_retries(self):
+        self.stable_window()
+        self.api.gone.return_value = True
+        self.handlers.launch.side_effect = [ClientStillRunning(), None]
+        self.poll()
+        self.assertEqual(self.worker.progress()["antigravity"], "等待后台退出")
+        self.now.return_value += 3 * _SECOND
+        self.poll()
+        self.poll()
+        self.assertEqual(self.handlers.launch.call_count, 2)
+        self.api.request_close.assert_called_once()
+        self.assertFalse(self.worker._tracked)
+
+    def test_background_residue_retry_is_bounded(self):
+        self.stable_window()
+        self.api.gone.return_value = True
+        self.handlers.launch.side_effect = ClientStillRunning()
+        self.poll()
+        self.now.return_value += 13 * _SECOND
+        self.poll()
+        self.handlers.launch.assert_called_once()
+        self.assertFalse(self.worker._tracked)
+
+    def test_ambiguous_launch_failure_never_retries(self):
+        self.stable_window()
+        self.api.gone.return_value = True
+        self.handlers.launch.side_effect = RuntimeError("Popen succeeded but app exited")
+        self.poll()
+        self.poll()
+        self.handlers.launch.assert_called_once()
+        self.assertFalse(self.worker._tracked)
+
+    def test_recovered_while_waiting_cancels_restart(self):
+        self.stable_window()
+        self.api.replacement.return_value = _Replacement(42, self.target.born, 7, True)
+        self.api.adopt.return_value = _Launch(_Adopted(42, 10, self.api), Path(sys.executable), ("new",))
+        self.poll()
+        self.assertFalse(self.worker.progress())
+        self.api.adopt.assert_called_once()
+        self.handlers.launch.assert_not_called()
+        self.worker.forget("antigravity")
+
     def test_prepare_must_succeed_before_both_close_and_relaunch(self):
         self.handlers.prepare.side_effect = ValueError("do not log any secrets")
-        self.poll()
+        self.stable_window()
         self.api.request_close.assert_not_called()
         self.assertNotIn("secrets", self.handlers.notify.call_args.args[1])
         self.worker.track("antigravity", self.old, sys.executable)
         self.handlers.prepare.side_effect = [None, OSError()]
-        self.poll()
+        self.stable_window()
         self.api.request_close.assert_called_once()
         self.api.gone.return_value = True
         self.poll()
@@ -103,9 +219,9 @@ class RecoveryTests(unittest.TestCase):
 
     def test_no_close_when_verified_route_changes_during_prepare(self):
         already = _Replacement(42, self.target.born, 7, True)
-        self.api.replacement.side_effect = [self.target, already, already]
+        self.api.replacement.side_effect = [self.target, self.target, already, already]
         self.api.adopt.return_value = _Launch(_Adopted(42, 10, self.api), Path(sys.executable), ("new",))
-        self.poll()
+        self.stable_window()
         self.poll()
         self.api.request_close.assert_not_called()
         self.api.adopt.assert_called_once_with(already, Path(sys.executable))
@@ -122,7 +238,7 @@ class RecoveryTests(unittest.TestCase):
         self.api.replacement.assert_not_called()
         self.assertIn("antigravity", self.worker._tracked)
         self.active["antigravity"] = (sys.executable, 17897, 12)
-        self.poll()
+        self.stable_window()
         self.api.request_close.assert_called_once_with(self.target)
         self.worker.forget("antigravity")
         self.worker.track("antigravity", self.old, sys.executable)
@@ -132,7 +248,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(self.worker._tracked)
 
     def test_no_second_close_if_update_repeats_immediately(self):
-        self.poll()
+        self.stable_window()
         self.api.gone.return_value = True
         self.handlers.launch.side_effect = lambda c: self.worker.track(c, self.old, sys.executable)
         self.poll()
@@ -143,10 +259,10 @@ class RecoveryTests(unittest.TestCase):
     def test_no_window_never_close_and_report_timeout(self):
         self.api.replacement.return_value = _Replacement(42, self.target.born, 0, False)
         self.poll()
-        self.now.return_value += 21 * _SECOND
+        self.now.return_value += 41 * _SECOND
         self.poll()
         self.api.request_close.assert_not_called()
-        self.handlers.notify.assert_called_once()
+        self.assertIn("无法确认", self.handlers.notify.call_args.args[1])
 
 
 class ReplacementTests(unittest.TestCase):
@@ -204,6 +320,12 @@ class ReplacementTests(unittest.TestCase):
     def test_wrong_creation_time_never_posts_to_reused_pid(self):
         self.assertFalse(_Windows.request_close(self.api, _Replacement(20, 109, 81, False)))
         self.api.post.assert_not_called()
+
+    def test_import_worker_does_not_hide_the_upgraded_desktop(self):
+        self.api.processes.return_value[30] = (21, "Antigravity.exe")
+        self.api.born.side_effect = [110, 120]
+        self.api.arguments.side_effect = [[], ["--import=plugin.mjs"]]
+        self.assertEqual(self.inspect().pid, 20)
 
     def test_versioned_change_allowed_only_within_known_install(self):
         with patch.dict(os.environ, LOCALAPPDATA=str(Path.cwd())):

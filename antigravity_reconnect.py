@@ -8,14 +8,19 @@ import os
 from pathlib import Path
 import time
 
-from antigravity_clients import _GUI_NAMES
+from antigravity_clients import ClientStillRunning, _GUI_NAMES
 from antigravity_connection_watch import _WindowsTables, _bind, _owners, _store_alias
 from antigravity_guard_targets import _standalone_root
 
 
 _SECOND = 10_000_000  # Windows FILETIME ticks
 _UPDATE_WINDOW = 120 * _SECOND
-_CLOSE_WINDOW = 20 * _SECOND
+_ANTIGRAVITY_STARTUP = 8 * _SECOND
+_STABLE_WINDOW = 2 * _SECOND
+_WINDOW_LIMIT = 40 * _SECOND
+_EXIT_REMINDER = 20 * _SECOND
+_EXIT_LIMIT = 120 * _SECOND
+_HELPER_GRACE = 12 * _SECOND
 
 
 def _now():
@@ -58,8 +63,11 @@ class _Launch:
     path: Path
     fingerprint: tuple
     exited: int = 0
-    closing: _Replacement = None
-    deadline: int = 0
+    candidate: _Replacement = None
+    stable_since: int = 0
+    close_sent: int = 0
+    reminded: bool = False
+    retry_until: int = 0
 
 
 @dataclass
@@ -99,6 +107,7 @@ class _Windows(_WindowsTables):
         self.visible = _bind(user, "IsWindowVisible", w.BOOL, w.HWND)
         self.enabled = _bind(user, "IsWindowEnabled", w.BOOL, w.HWND)
         self.window = _bind(user, "GetWindow", w.HWND, w.HWND, w.UINT)
+        self.popup = _bind(user, "GetLastActivePopup", w.HWND, w.HWND)
         self.class_name = _bind(user, "GetClassNameW", ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
         self.post = _bind(user, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 
@@ -163,6 +172,9 @@ class _Windows(_WindowsTables):
         if not self.enumerate(collect, 0) or len(matches) != 1:
             return 0
         hwnd = matches[0]
+        popup = self.popup(hwnd)
+        if popup and popup != hwnd and self.visible(popup):
+            return 0  # A save prompt or another active dialog needs user input.
         name = ctypes.create_unicode_buffer(128)
         self.class_name(hwnd, name, len(name))
         return hwnd if self.enabled(hwnd) and name.value == "Chrome_WidgetWin_1" else 0
@@ -194,6 +206,8 @@ class _Windows(_WindowsTables):
                     raise
                 if any(arg == "--type" or arg.startswith("--type=") for arg in args):
                     continue  # Chromium helper, not a desktop window.
+                if client == "antigravity" and any(arg == "--import" or arg.startswith("--import=") for arg in args):
+                    continue  # Antigravity also runs its Node worker under the desktop EXE.
                 if (_fingerprint(self.image(handle)) == tracked.fingerprint
                         and not {"--updated", "--squirrel-firstrun"}.intersection(args)):
                     continue  # A normal exit and manual relaunch is not an update.
@@ -240,6 +254,17 @@ class AutoReconnect:
         if tracked and isinstance(tracked.process, _Adopted):
             self._api.close(tracked.process._handle)
 
+    def progress(self):
+        states = {}
+        for client, tracked in self._tracked.items():
+            if tracked.retry_until:
+                states[client] = "等待后台退出"
+            elif tracked.close_sent:
+                states[client] = "请完全退出应用" if tracked.reminded else "等待应用退出"
+            elif tracked.candidate:
+                states[client] = "等待窗口就绪"
+        return states
+
     def track(self, client, process, path):
         if client not in _GUI_NAMES or not process or not path:
             return
@@ -269,52 +294,105 @@ class AutoReconnect:
     def _recover(self, client, tracked, route, prepare, launch, notify):
         api = self._api
         now = _now()
-        if tracked.closing:
-            if now > tracked.deadline:
-                self.forget(client)
-                notify(client, "未及时确认更新进程退出，请检查托盘或保存提示后手动启动。")
-            elif route[0] and api.gone(tracked.closing):
-                self.forget(client)  # launch() registers the new process on success.
-                prepare(client)
-                launch(client)
-                notify(client, "已通过专用代理重新启动更新后的客户端。")
+        if tracked.close_sent:
+            self._wait_for_exit(client, tracked, route, prepare, launch, notify, now)
             return
         if not tracked.exited:
             tracked.exited = api.exit_time(tracked.process)
         if not tracked.exited <= now <= tracked.exited + _UPDATE_WINDOW:
             self.forget(client)
             return
+        if tracked.candidate and api.gone(tracked.candidate):
+            # We never sent WM_CLOSE. Do not undo a user's own exit.
+            self.forget(client)
+            notify(client, "更新窗口已自行退出，自动接回已停止。")
+            return
         if not route[0]:
+            tracked.stable_since = 0
             return  # Installer may temporarily remove the executable or alias.
         target = api.replacement(client, tracked, route)
         if not target:
+            tracked.stable_since = 0
             return
         if target.proxied:
-            prepare(client)
-            self.forget(client)
-            self._tracked[client] = api.adopt(target, Path(route[0]))
-            notify(client, "更新后的客户端已带专用代理参数或已连接专用端口，无需重启。")
+            self._adopt(client, target, route, prepare, notify)
             return
         if now - self._last_close.get(client, -_UPDATE_WINDOW) < _UPDATE_WINDOW:
             self.forget(client)
             notify(client, "短时间内再次检测到更新重启，已停止自动接回，请手动检查。")
             return
-        if now > target.born + _CLOSE_WINDOW:
+        if now > target.born + _WINDOW_LIMIT:
             self.forget(client)
             notify(client, "无法确认单一可关闭的更新窗口，请保存工作并完全退出后手动启动。")
             return
-        if not target.window:
+        # The first Antigravity window may still be loading or be replaced by
+        # the actual Hub. Require the same usable HWND across separate polls.
+        previous = tracked.candidate
+        if previous and (target.pid, target.born) != (previous.pid, previous.born):
+            self.forget(client)
+            notify(client, "更新期间主进程再次变化，已停止自动关窗，请检查客户端。")
             return
-        prepare(client)
+        if not previous:
+            notify(client, f"检测到更新后缺少专用代理 PID={target.pid}，等待主窗口稳定。")
+        tracked.candidate = target
+        if not target.window or (client == "antigravity" and now - target.born < _ANTIGRAVITY_STARTUP):
+            tracked.stable_since = 0
+            return
+        if target != previous or not tracked.stable_since:
+            tracked.stable_since = now
+            return
+        if now - tracked.stable_since < _STABLE_WINDOW or prepare(client) is False:
+            return
         # Protection setup can take time. Verify the identical new instance,
         # its routing and its window again immediately before asking it to exit.
-        if api.replacement(client, tracked, route) != target or _now() > target.born + _CLOSE_WINDOW:
+        if api.replacement(client, tracked, route) != target or _now() > target.born + _WINDOW_LIMIT:
+            tracked.stable_since = 0
             return
         if not api.request_close(target):
             self.forget(client)
             notify(client, "更新窗口未接受关闭请求，请完全退出后手动启动。")
             return
-        tracked.closing = target
-        self._last_close[client] = _now()
-        tracked.deadline = self._last_close[client] + _CLOSE_WINDOW
-        notify(client, "更新进程缺少专用代理，已请求正常关闭，等待退出后自动接回。")
+        self._last_close[client] = tracked.close_sent = _now()
+        notify(client, f"已请求正常关闭更新窗口 PID={target.pid}，等待退出后自动接回。")
+
+    def _adopt(self, client, target, route, prepare, notify):
+        if prepare(client) is False:
+            return
+        replacement = self._api.adopt(target, Path(route[0]))
+        self.forget(client)
+        self._tracked[client] = replacement
+        notify(client, "更新后的客户端已带专用代理参数或已连接专用端口，无需重启。")
+
+    def _wait_for_exit(self, client, tracked, route, prepare, launch, notify, now):
+        # Post WM_CLOSE only once. A dialog, a tray setting, or a user declining
+        # to close must not cause repeated close requests or forced termination.
+        elapsed = now - tracked.close_sent
+        if elapsed > _EXIT_LIMIT or (tracked.retry_until and now > tracked.retry_until):
+            self.forget(client)
+            notify(client, "自动接回等待超时。请保存工作、完全退出客户端，再点「启动」。")
+            return
+        if not self._api.gone(tracked.candidate):
+            if route[0]:
+                current = self._api.replacement(client, tracked, route)
+                if (current and current.proxied and current.pid == tracked.candidate.pid
+                        and current.born == tracked.candidate.born):
+                    self._adopt(client, current, route, prepare, notify)
+                    return
+            if elapsed >= _EXIT_REMINDER and not tracked.reminded:
+                tracked.reminded = True
+                notify(client, "请保存工作并完全退出客户端（含托盘）。仍在等待自动接回，无需重复启动。")
+            return
+        if not route[0] or prepare(client) is False:
+            return
+        try:
+            launch(client)
+        except ClientStillRunning:
+            # The desktop's helpers sometimes outlive the GUI. Only retry a
+            # proven pre-launch refusal, never an ambiguous Popen failure.
+            if not tracked.retry_until:
+                tracked.retry_until = _now() + _HELPER_GRACE
+                notify(client, "主进程已退出，正在等待同名后台程序退出。")
+            return
+        if self._tracked.get(client) is tracked:  # launch normally registers its own process.
+            self.forget(client)
+        notify(client, "已通过专用代理重新启动更新后的客户端，等待实际连接。")

@@ -20,6 +20,10 @@ _GUI_NAMES = {
 _launched = {}
 
 
+class ClientStillRunning(RuntimeError):
+    """An existing desktop image prevented a launch before Popen was called."""
+
+
 def default_client_path(client):
     local = Path(os.environ["LOCALAPPDATA"])
     programs = local / "Programs"
@@ -105,7 +109,7 @@ def launch_client(client, executable, port, *, launch_mode="chromium", name=None
             return previous[0]
         raise RuntimeError(f"{name} 仍在使用先前的启动配置。请保存任务并完全退出，再用新配置启动。")
     if _desktop_running(client, exe):
-        raise RuntimeError(f"{name} 桌面端已在运行。请保存任务并完全退出（含托盘），再从这里启动以使用专用代理。")
+        raise ClientStillRunning(f"{name} 桌面端已在运行。请保存任务并完全退出（含托盘），再从这里启动以使用专用代理。")
     proxy = f"http://127.0.0.1:{port}"
     env = dict(os.environ, HTTP_PROXY=proxy, HTTPS_PROXY=proxy, ALL_PROXY=proxy,
                NO_PROXY="localhost,127.0.0.1,::1,[::1]", NODE_USE_ENV_PROXY="1")

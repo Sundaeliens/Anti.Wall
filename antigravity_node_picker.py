@@ -120,7 +120,7 @@ def serve(commands, events):
     watch = ConnectionWatch()
     watch_paths = {}
     app_names = dict(CLIENT_NAMES)
-    reported_routes = ({}, set())
+    reported_routes = ({}, set(), {})
     protection = ClientProtection(store.data_dir, journal)
     reconnect = AutoReconnect()
     reported_log_error = ""
@@ -165,6 +165,9 @@ def serve(commands, events):
         protection.ensure(client, core.process)
         if (core.port != routes.ports[client] or not core._owns_listener() or core.selected() != choice):
             raise RuntimeError("专用端口或所选节点不一致。")
+        # A disable, exit or settings change can arrive while UAC is open.
+        # Process pending commands before acting on the earlier snapshot.
+        return commands.empty()
 
     def poll_updates():
         active = {}
@@ -207,7 +210,7 @@ def serve(commands, events):
             protection.poll(routes.cores, notify)
             if commands.empty():
                 poll_updates()
-            observed = (dict(watch.other_proxies), frozenset(watch.connected))
+            observed = (dict(watch.other_proxies), frozenset(watch.connected), reconnect.progress())
             if observed != reported_routes:
                 reported_routes = observed
                 events.put(("observed_routes", *observed))
@@ -536,8 +539,8 @@ class ProtectionDialog(tk.Toplevel):
         for row, (name, help_text) in enumerate((
             ("防直连", "阻止受保护程序直连外网。退出 Anti.Wall 后，Windows 规则仍然生效。"),
             ("锁定节点", "需管理员授权。仅放行专用代理和已识别的本机通信。退出工具后仍拦截，需取消勾选并应用才能解除。"),
-            ("自动接回", "仅用于从 Anti.Wall 启动的会话。若更新重启后丢失代理，\n"
-                         "会请求正常关闭新窗口并通过专用代理重启。单开此项无法阻止临时走其他网络。"),
+            ("自动接回", "仅用于从 Anti.Wall 启动的会话。更新后丢失代理时，等窗口稳定再请求正常关闭，最多等 2 分钟。"
+                         "若提示保存或仍在托盘，请保存并完全退出应用。单开此项无法阻止临时走其他网络。"),
         )):
             ttk.Label(hints, text=name).grid(row=row, column=0, sticky="nw", padx=(0, 14), pady=3)
             ttk.Label(hints, text=help_text, wraplength=table.winfo_reqwidth() - 105,
@@ -612,6 +615,7 @@ class Picker:
         self.pending_enable = None
         self.observed_proxies = {}
         self.connected = set()
+        self.recovery_status = {}
         self.route_notice = ""
         self.log_view = None
         self.stopped = False
@@ -735,7 +739,8 @@ class Picker:
         self.single_button.configure(state="normal" if available and selected and not self.waiting else "disabled")
         self.all_button.configure(state="normal" if available and any(self.catalog.values()) and not self.waiting else "disabled")
         self.node_heading.set(f"为 {self.apps[self.client]['name']} 选择节点")
-        observed = dict.fromkeys(self.connected, "connected")
+        observed = dict(self.recovery_status)
+        observed.update(dict.fromkeys(self.connected, "connected"))
         observed.update(self.observed_proxies)
         self.app_list.render(self.apps, self.states, self.client, available, self.pending_enable, observed)
 
@@ -1015,7 +1020,7 @@ class Picker:
             self.status.set(event[1])
             return
         if kind == "observed_routes":
-            self.observed_proxies, self.connected = event[1:]
+            self.observed_proxies, self.connected, self.recovery_status = event[1:]
             previous = self.route_notice
             self.route_notice = ""
             if self.observed_proxies:
