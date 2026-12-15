@@ -189,6 +189,11 @@ class _CoreJob:
             self.handle = None
 
 
+def _byte_count(value):
+    # Missing counters cannot be treated as a reset to zero.
+    return value if type(value) is int and value >= 0 else None
+
+
 class DedicatedCore:
     def __init__(self, *, profiles=None, port=17897, client="antigravity"):
         if profiles is None:
@@ -200,6 +205,7 @@ class DedicatedCore:
         self._files = {}
         self._running_routes = {}
         self._preview = None
+        self.traffic_sample = None
         self.core_source = core_dir() / "mihomo.exe"
         # Source checkouts can use the installed engine for development.
         if not getattr(sys, "frozen", False) and not self.core_source.is_file():
@@ -362,6 +368,7 @@ class DedicatedCore:
 
     def connection_snapshot(self):
         """Active connections on this client's listener, in selection-to-exit order."""
+        self.traffic_sample = None
         payload = self._request("GET", "/connections", timeout=0.5)
         if not isinstance(payload, dict) or "connections" not in payload:
             raise ValueError("无法读取内核连接列表。")
@@ -370,6 +377,7 @@ class DedicatedCore:
             raise ValueError("内核返回的连接列表格式有误。")
         groups = {key: name for name, key in self._keys.items()}
         snapshots = {}
+        counters = {}
         for row in rows or ():
             if not isinstance(row, dict) or not isinstance(row.get("metadata"), dict):
                 continue
@@ -378,16 +386,27 @@ class DedicatedCore:
                     not isinstance(row.get("id"), str) or not isinstance(row.get("chains"), list)):
                 continue
             chain = self._chain_prefix(row)
+            provider = None
             for hop in reversed(row["chains"]):
                 if not isinstance(hop, str):
                     continue
                 key, sep, node = hop.partition(" | ")
                 if sep and re.fullmatch(r"[0-9a-f]{24}", key):
+                    # A live connection can predate a change of selected node.
+                    provider = groups.get(key)
                     hop = f"{groups[key]} / {node}" if key in groups else node
                 chain.append(hop)
             if chain:
                 host = meta.get("host") or meta.get("destinationIP")
                 snapshots[row["id"]] = (host, meta.get("destinationPort"), chain)
+            if provider and "DIRECT" not in row["chains"] and "REJECT" not in row["chains"]:
+                up, down = _byte_count(row.get("upload")), _byte_count(row.get("download"))
+                if up is not None and down is not None:
+                    counters[row["id"]] = [provider, up, down]
+        # Kernel totals include short-lived connections and, for shared
+        # listeners, direct traffic. Only known proxy chains identify a plan.
+        self.traffic_sample = dict(up=_byte_count(payload.get("uploadTotal")),
+                                   down=_byte_count(payload.get("downloadTotal")), connections=counters)
         return snapshots
 
     def delay(self, group, node):

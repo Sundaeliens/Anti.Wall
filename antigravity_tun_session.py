@@ -149,7 +149,10 @@ def _run(sock):
                 if core is None or not core.mounted or core.process.poll() is not None or not tun_ready():
                     return
             else:
-                _send(sock, {"ok": result})
+                reply = {"ok": result}
+                if cmd == "snapshot" and isinstance(core.traffic_sample, dict):
+                    reply["traffic"] = core.traffic_sample
+                _send(sock, reply)
     _send(sock, {"ok": True})
 
 
@@ -181,6 +184,7 @@ class TunSession:
         self.sock = None
         self.active = False
         self._last = None
+        self.traffic_sample = None
 
     def __enter__(self):
         check_conflicts()
@@ -220,6 +224,8 @@ class TunSession:
             raise RuntimeError("TUN 控制连接中断，已请求助手释放网卡。") from exc
         if "error" in reply:
             raise RuntimeError("TUN · " + reply["error"])
+        if command == "snapshot":
+            self.traffic_sample = reply.get("traffic")
         return reply["ok"]
 
     def configure(self, profiles, settings, rules, choices, *, tun_apps):
@@ -232,6 +238,7 @@ class TunSession:
             self.active = True
 
     def connection_snapshot(self):
+        self.traffic_sample = None
         return self._call("snapshot", timeout=4)
 
     def healthy(self):

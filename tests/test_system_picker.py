@@ -39,6 +39,8 @@ class SystemPickerTests(TestCase):
             stack.enter_context(patch.object(sys, "frozen", True, create=True))
             stack.enter_context(patch("antigravity_node_core.core_dir", return_value=bundled))
             stack.enter_context(patch("antigravity_subscriptions.SubscriptionStore", return_value=store))
+            fetch = stack.enter_context(patch("antigravity_traffic.fetch_quota",
+                return_value=dict(used=42, total=1000, updated=100, expire=None)))
             stack.enter_context(patch("antigravity_node_picker.read_choice", return_value=None))
             stack.enter_context(patch("antigravity_routes.configured_app_path", return_value=None))
             stack.enter_context(patch("antigravity_system.autostart_enabled", return_value=False))
@@ -74,6 +76,12 @@ class SystemPickerTests(TestCase):
             try:
                 self.assertIn("local", receive("ready")[2])
                 self.assertFalse(receive("system_snapshot")[1]["enabled"])
+                self.assertTrue(receive("traffic")[1]["syncing"])
+                self.assertEqual(receive("traffic")[1]["rows"][0]["used"], 42)
+                fetch.return_value = dict(used=54, total=1000, updated=102, expire=None)
+                commands.put(("refresh_traffic", None))
+                self.assertTrue(receive("traffic")[1]["syncing"])
+                self.assertEqual(receive("traffic")[1]["rows"][0]["used"], 54)
                 commands.put(("apply", ("codex", ("local", "first"))))
                 self.assertFalse(receive("state")[1]["codex"]["enabled"])
                 action("save_rules", [dict(domain="app.test", kind="suffix", target="codex")])

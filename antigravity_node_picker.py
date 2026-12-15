@@ -27,6 +27,8 @@ from antigravity_subscription_dialog import SubscriptionDialog
 from antigravity_system import DEFAULT_SETTINGS, SYSTEM_PORT, SystemProxy, ProxyConflict
 from antigravity_system_panel import SystemPanel, SystemOptions
 from antigravity_rules_dialog import RulesDialog
+from antigravity_traffic import TrafficMonitor
+from antigravity_traffic_panel import TrafficPanel
 from antigravity_tray import TrayIcon, restore_existing, set_taskbar_identity
 
 
@@ -120,6 +122,7 @@ def serve(commands, events):
     store = SubscriptionStore()
     routes = ClientRoutes(store)
     journal = RouteJournal(store.data_dir)
+    traffic = TrafficMonitor(store)
     system = SystemProxy(store.data_dir, routes, journal)
     watch = ConnectionWatch()
     watch_paths = {}
@@ -141,6 +144,9 @@ def serve(commands, events):
 
     def push_system(message="", done=False):
         events.put(("system_snapshot", system.snapshot(), message, done))
+
+    def push_traffic():
+        events.put(("traffic", traffic.snapshot(app_names)))
 
     def sync_system():
         try:
@@ -223,6 +229,8 @@ def serve(commands, events):
                 system.log("启动时未开启系统代理 · " + type(exc).__name__)
         events.put(ready)
         push_system(notice)
+        if ready[0] == "ready":
+            traffic.subscriptions(routes.entries)
         while True:
             try:
                 update = system.poll()
@@ -235,7 +243,9 @@ def serve(commands, events):
                 sampling["system"] = system.core
             if system.tun:
                 sampling["tun"] = system.tun
-            journal.poll(sampling)
+            if journal.poll(sampling):
+                traffic.poll(sampling, routes.choice)
+                push_traffic()
             for client in watch_paths.keys() - routes.cores.keys():
                 del watch_paths[client]
             for client in routes.cores.keys() - watch_paths.keys():
@@ -257,7 +267,7 @@ def serve(commands, events):
                 reported_log_error = journal.last_error
                 events.put(("log_health", reported_log_error))
             try:
-                command, data = commands.get(timeout=2)
+                command, data = commands.get(timeout=journal.seconds_to_poll())
             except Empty:
                 exited = routes.reap()
                 if exited:
@@ -270,7 +280,10 @@ def serve(commands, events):
             if command == "close":
                 break
             try:
-                if command == "system_enable":
+                if command == "refresh_traffic":
+                    traffic.refresh()
+                    push_traffic()
+                elif command == "system_enable":
                     choice, takeover = data
                     system.enable(choice=choice, takeover=takeover)
                     push_system("系统代理已开启，使用 Windows 系统代理的应用将按当前模式联网。", True)
@@ -326,6 +339,8 @@ def serve(commands, events):
                             action = "订阅更新后路由生效" if state["enabled"] else "节点已移除，代理关闭"
                             journal.event(client, action, port=state["port"], choice=state["choice"] or previous[client]["choice"])
                     events.put(("saved", routes.entries, routes.catalog, routes.states(), renames))
+                    traffic.subscriptions(routes.entries, store.take_quotas())
+                    push_traffic()
                     sync_system()
                 elif command == "probe":
                     batch.submit(probe_batch, dict(routes.profiles), events, tuple(data), stopping)
@@ -429,6 +444,7 @@ def serve(commands, events):
         finally:
             try:
                 batch.shutdown(wait=True, cancel_futures=True)
+                traffic.close()
             finally:
                 close_guard_checks()
                 events.put(("stopped",))
@@ -813,7 +829,7 @@ class Picker:
         self.progress = tk.StringVar(root)
         self.status = tk.StringVar(root, value="正在读取节点…")
         footer = ttk.Frame(frame)
-        footer.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        footer.grid(row=5, column=0, sticky="ew", pady=(6, 0))
         footer.columnconfigure(0, weight=1)
         # Let the window size the message column. A label sized to its text
         # otherwise resizes the entire window on every proxy state change.
@@ -839,6 +855,26 @@ class Picker:
             self.app_list.canvas.configure(height=lines * self.app_list.row_height)
             root.update_idletasks()
         height = min(root.winfo_reqheight(), height_limit)
+        # Freeze the previous window footprint. The node table is the only
+        # elastic row, so collapsing traffic gives the space back to it.
+        frame.configure(padding=(14, 6))
+        self.system_panel.grid_configure(pady=(5, 0))
+        apps_panel.configure(padding=(12, 6))
+        apps_panel.grid_configure(pady=5)
+        apps_header.pack_configure(pady=(0, 4))
+        self.app_list.canvas.configure(height=min(3 * self.app_list.row_height,
+                                                  self.app_list.canvas.winfo_reqheight()))
+        panel.configure(padding=(12, 5))
+        toolbar.grid_configure(pady=(0, 4))
+        buttons.grid_configure(pady=(4, 0))
+        footer.grid_configure(pady=(4, 0))
+        self.traffic = TrafficPanel(frame, lambda: self.commands.put(("refresh_traffic", None)))
+        self.traffic.grid(row=4, column=0, sticky="ew", pady=(5, 0))
+        root.update_idletasks()
+        # Leave room for the table header and at least two selectable nodes.
+        excess = root.winfo_reqheight() - height - 60
+        if excess > 0:
+            self.traffic.set_max_rows(3 - (excess + self.traffic.row_height - 1) // self.traffic.row_height)
         root.geometry(f"{width}x{height}")
         root.minsize(width, height)
         root.maxsize(width, height)
@@ -1197,6 +1233,9 @@ class Picker:
 
     def handle(self, event):
         kind = event[0]
+        if kind == "traffic":
+            self.traffic.render(event[1])
+            return
         if kind == "system_snapshot":
             _, self.system, message, done = event
             if done:

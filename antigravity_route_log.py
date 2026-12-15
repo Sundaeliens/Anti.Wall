@@ -37,7 +37,7 @@ def _target(host, port):
 class RouteJournal:
     MAX_BYTES = 1024 * 1024
     BACKUPS = 2
-    POLL_SECONDS = 2
+    POLL_SECONDS = 1
 
     def __init__(self, data_dir):
         self.path = Path(data_dir) / "logs" / LOG_FILENAME
@@ -84,10 +84,13 @@ class RouteJournal:
             fields.append(_label(detail))
         return self._write(fields)
 
+    def seconds_to_poll(self):
+        return max(0.05, self._next_poll - time.monotonic())
+
     def poll(self, cores):
         now = time.monotonic()
         if now < self._next_poll:
-            return
+            return False
         self._next_poll = now + self.POLL_SECONDS
         for client in self._seen.keys() | self._poll_errors.keys():
             if client not in cores:
@@ -115,3 +118,4 @@ class RouteJournal:
                 if not self._write(fields):
                     break
                 seen.add(ident)
+        return True

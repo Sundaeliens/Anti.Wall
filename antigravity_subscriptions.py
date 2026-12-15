@@ -9,8 +9,9 @@ import re
 import socket
 import ssl
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from antigravity_settings import atomic_write as _atomic_write, config_dir
@@ -70,7 +71,9 @@ class _SelectedNodeProxy(ProxyHandler):
     https_open = http_open
 
 
-def _download(source, proxy_port=None):
+@contextmanager
+def _subscription_response(source, proxy_port=None):
+    """Use the same request settings for quota lookups and provider downloads."""
     request = Request(_request_url(source), headers={"User-Agent": "clash.meta", "Accept-Encoding": "identity"})
     handlers = [_SubscriptionRedirect()]
     if proxy_port is not None:
@@ -79,21 +82,12 @@ def _download(source, proxy_port=None):
         opener = build_opener(*handlers)
     except FileNotFoundError:
         raise ValueError("下载组件缺少运行文件，连接尚未发出。请更新节点选择器。") from None
-    deadline = time.monotonic() + 15
     try:
         with opener.open(request, timeout=8) as response:
-            data = bytearray()
-            length = response.headers.get("Content-Length", "").strip()
-            while len(data) <= _MAX_BYTES:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
-                block = response.read1(min(65536, _MAX_BYTES + 1 - len(data)))
-                if not block:
-                    break
-                data.extend(block)
-            if len(data) <= _MAX_BYTES and length.isdecimal() and len(data) != int(length):
-                raise EOFError
+            yield response
     except (OSError, ValueError, EOFError, http.client.HTTPException) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         status = getattr(exc, "code", None)
         cause = getattr(exc, "reason", exc)
         if isinstance(status, int):
@@ -111,29 +105,52 @@ def _download(source, proxy_port=None):
             code = getattr(cause, "winerror", None) or getattr(cause, "errno", None)
             reason = type(cause).__name__ + (f" {code}" if isinstance(code, int) else "")
         raise ValueError(f"未能下载订阅（{reason}）。") from None
+
+
+def _download(source, proxy_port=None, *, with_header=False):
+    deadline = time.monotonic() + 15
+    with _subscription_response(source, proxy_port) as response:
+        data = bytearray()
+        length = response.headers.get("Content-Length", "").strip()
+        while len(data) <= _MAX_BYTES:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            block = response.read1(min(65536, _MAX_BYTES + 1 - len(data)))
+            if not block:
+                break
+            data.extend(block)
+        if len(data) <= _MAX_BYTES and length.isdecimal() and len(data) != int(length):
+            raise EOFError
+        header = response.headers.get("Subscription-Userinfo")
     if len(data) > _MAX_BYTES:
         raise ValueError("订阅文件超过 16 MB。")
     if not data.strip():
         raise ValueError("订阅返回了空文件。")
     # Only the node provider parser consumes this payload. The private core
     # never loads subscription-supplied routing rules, scripts or listeners.
-    return data
+    return (data, header) if with_header else data
 
 
 def _clash_items(text):
-    # Read only top-level profile records and their own scalar fields. Verge's
-    # profile registry also includes scripts, mixins and nested options.
+    # Only read fields of the profile itself and its immediate quota block.
+    # Never copy subscription URLs, scripts or nested options out of Verge.
     records = []
     indent = None
+    in_extra = False
     for line in text.splitlines():
         content = line.lstrip(" ")
         depth = len(line) - len(content)
         if content.startswith("- uid:") and (indent is None or depth == indent):
             indent = depth
             records.append({})
-        elif records and depth == indent + 2:
+            in_extra = False
+        elif records and content and not content.startswith("#"):
             key, _, value = content.partition(":")
-            if key not in ("type", "name", "file"):
+            if depth == indent + 2:
+                in_extra = key == "extra" and not value.strip()
+                if key not in ("type", "name", "file", "updated"):
+                    continue
+            elif not (in_extra and depth == indent + 4 and key in ("upload", "download", "total", "expire")):
                 continue
             value = value.strip()
             if value.startswith('"'):
@@ -156,6 +173,7 @@ class SubscriptionStore:
                           Path(os.environ["APPDATA"]) / "io.github.clash-verge-rev.clash-verge-rev")
         self.config = self.data_dir / "subscriptions.json"
         self.cache_dir = self.data_dir / "providers"
+        self._quotas = {}
 
     def imports(self):
         try:
@@ -230,6 +248,10 @@ class SubscriptionStore:
         return clean
 
     def prepare(self, entries, prior_entries, *, refresh_ids=(), proxy_route=None):
+        from antigravity_quota import fetch_quota, parse_header
+
+        self._quotas = {}
+        quotas = {}
         entries = self._validate(entries)
         previous = {entry["id"]: entry for entry in prior_entries}
         refresh_ids = set(refresh_ids)
@@ -249,9 +271,21 @@ class SubscriptionStore:
                 if entry["kind"] == "clash":
                     payload = self._read_clash(entry)
                 else:
-                    payload = _download(entry["source"], port)
+                    payload, header = _download(entry["source"], port, with_header=True)
                 entry["cache"] = self._store_payload(payload)
+                try:
+                    quotas[entry["id"]] = (fetch_quota(entry, self.verge_dir) if entry["kind"] == "clash"
+                                           else parse_header(header))
+                except (OSError, ValueError):
+                    # A bad counter must not invalidate a working node list.
+                    quotas[entry["id"]] = None
+        self._quotas = quotas
         return entries
+
+    def take_quotas(self):
+        """Consume metadata from the last successfully prepared update once."""
+        quotas, self._quotas = self._quotas, {}
+        return quotas
 
     def _read_clash(self, entry):
         try:
