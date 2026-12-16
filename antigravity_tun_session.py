@@ -1,8 +1,9 @@
 """Short-lived TUN worker. Keep the UI and all launched applications unprivileged."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import ctypes
 from ctypes import wintypes
+import hashlib
 import ipaddress
 import json
 import os
@@ -14,6 +15,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 from antigravity_connection_watch import _WindowsTables
@@ -193,10 +195,11 @@ def _read_handshake(sock, ticket):
     raise TunHandshakeError("REPLY")
 
 
-def _profiles(files):
+def _profiles(files, root=None):
     # Only a digest from the local subscription cache is accepted. In
     # particular the parent cannot specify an executable or config path.
-    root = config_dir() / "providers"
+    if root is None:
+        root = config_dir() / "providers"
     if not re.fullmatch("[A-Za-z]:", root.drive) or root.resolve() != root:
         raise ValueError("TUN 仅接受本机的订阅缓存目录。")
     result = {}
@@ -210,7 +213,7 @@ def _profiles(files):
     return result
 
 
-def _decode_plan(plan):
+def _decode_plan(plan, cache=None):
     from antigravity_system import validate_rules, validate_settings
     settings = validate_settings(plan["settings"])
     choices = plan["choices"]
@@ -225,10 +228,57 @@ def _decode_plan(plan):
             or ".." in internal.parts or re.search(r'[\x00-\x1f:*?"<>|]', str(internal)[2:])
             or internal.name != PRIVATE_CORE_NAME or not internal.parent.name.startswith("AntiWall-runtime-")):
         raise ValueError("无法确定专用代理内核的路径。")
-    return _profiles(plan["files"]), settings, rules, choices, processes, str(internal)
+    if cache is not None:
+        # The service account has a different LOCALAPPDATA. This is a rule
+        # literal only, never a directory the elevated worker reads or writes.
+        local = Path(plan["user_local"])
+        if (not local.is_absolute() or not re.fullmatch("[A-Za-z]:", local.drive)
+                or ".." in local.parts or re.search(r'[\x00-\x1f:*?"<>|]', str(local)[2:])):
+            raise ValueError("用户应用目录无效。")
+        settings["_user_local"] = str(local)
+    return _profiles(plan["files"], cache), settings, rules, choices, processes, str(internal)
 
 
-def _run(sock):
+_MAX_PROVIDER = 16 * 1024 * 1024
+_MAX_TRANSFER = 64 * 1024 * 1024
+
+
+def _provider_bytes(profiles):
+    # Read as the interactive user. Never give the service a path to open on
+    # the user's behalf. Finish validation before sending the control frame.
+    data, total = {}, 0
+    for path in profiles.values():
+        path = Path(path)
+        if path.stem in data:
+            continue
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_PROVIDER + 1)
+        total += len(raw)
+        if len(raw) > _MAX_PROVIDER or total > _MAX_TRANSFER:
+            raise ValueError("服务模式支持单份订阅不超过 16 MiB，合计不超过 64 MiB。")
+        if hashlib.sha256(raw).hexdigest() != path.stem:
+            raise ValueError("订阅内容已变化，请刷新订阅后重试。")
+        data[path.stem] = raw
+    return [data[key] for key in sorted(data)]
+
+
+def _receive_providers(sock, files, cache):
+    total = 0
+    for digest in sorted(set(files.values())):
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("TUN 订阅摘要无效。")
+        length, = struct.unpack("!I", _read(sock, 4))
+        total += length
+        if not 0 < length <= _MAX_PROVIDER or total > _MAX_TRANSFER:
+            raise ValueError("TUN 订阅长度无效。")
+        raw = _read(sock, length)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("TUN 订阅校验失败。")
+        with (cache / (digest + ".yaml")).open("xb") as stream:
+            stream.write(raw)
+
+
+def _run(sock, *, service=False):
     # EOF is a shutdown signal if the parent process exits abnormally.
     with ExitStack() as stack:
         core = None
@@ -241,14 +291,26 @@ def _run(sock):
             cmd = request["command"]
             if cmd == "stop":
                 break
+            # A bad binary frame makes the stream unusable. Close this
+            # session rather than interpreting residual bytes as commands.
+            staging = tempfile.TemporaryDirectory(prefix="AntiWall-input-") if (
+                service and cmd == "configure") else nullcontext()
             try:
                 if cmd == "configure":
-                    profiles, settings, rules, choices, processes, image = _decode_plan(request)
-                    new = core is None
-                    if new:
-                        core = stack.enter_context(TunCore(profiles=profiles))
-                    core.configure(profiles, settings, rules, choices,
-                                   tun_apps=processes, internal_image=image)
+                    with staging as folder:
+                        cache = Path(folder).resolve() if folder else None
+                        if cache is not None:
+                            try:
+                                _receive_providers(sock, request["files"], cache)
+                            except (ValueError, OSError, TypeError, KeyError):
+                                _send(sock, {"error": "服务接收订阅失败，已关闭本次连接。"})
+                                return
+                        profiles, settings, rules, choices, processes, image = _decode_plan(request, cache)
+                        new = core is None
+                        if new:
+                            core = stack.enter_context(TunCore(profiles=profiles))
+                        core.configure(profiles, settings, rules, choices,
+                                       tun_apps=processes, internal_image=image)
                     if new:
                         # A closed main window must not trigger late activation.
                         if select.select([sock], [], [], 0)[0]:
@@ -297,12 +359,15 @@ class TunSession:
 
     def __init__(self):
         self.sock = None
+        self.service = False
         self.active = False
         self._last = None
         self.traffic_sample = None
 
     def __enter__(self):
+        from antigravity_tun_service import enabled, launch
         check_conflicts()
+        self.service = enabled()
         with pinned_engine():
             self.image = _CORE_IMAGES.get(core_dir() / "mihomo.exe")
             with socket.socket() as listener:
@@ -313,7 +378,8 @@ class TunSession:
                 except OSError as exc:
                     raise TunHandshakeError("LISTEN", exc.winerror) from exc
                 ticket = secrets.token_hex(32)
-                _start_worker(listener.getsockname()[1], ticket)
+                start = launch if self.service else _start_worker
+                start(listener.getsockname()[1], ticket)
                 listener.settimeout(25)
                 try:
                     sock, _ = listener.accept()
@@ -330,12 +396,15 @@ class TunSession:
                     raise
         return self
 
-    def _call(self, command, timeout=40, **params):
+    def _call(self, command, timeout=40, *, providers=(), **params):
         if self.sock is None:
             raise RuntimeError("TUN 助手已停止。")
         try:
             self.sock.settimeout(timeout)
             _send(self.sock, dict(command=command, **params))
+            for raw in providers:
+                self.sock.sendall(struct.pack("!I", len(raw)))
+                self.sock.sendall(raw)
             reply = _receive(self.sock)
         except (OSError, ValueError) as exc:
             self.sock.close()
@@ -352,7 +421,11 @@ class TunSession:
                     settings=settings, rules=rules, choices=choices,
                     processes=tun_apps, internal_image=str(self.image))
         if plan != self._last:
-            self._call("configure", **plan)
+            if self.service:
+                self._call("configure", **plan, user_local=os.environ["LOCALAPPDATA"],
+                           providers=_provider_bytes(profiles))
+            else:
+                self._call("configure", **plan)
             self._last = plan
             self.active = True
 

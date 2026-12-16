@@ -77,7 +77,7 @@ def _plan(settings, rules, choices, keys, catalog, *, system_apps=None, tun_apps
             literal = re.escape(str(internal_image)).replace(",", r"\x2c")
             lines.insert(0, f"PROCESS-PATH-REGEX,(?i)^{literal}$,DIRECT")
         lines.append("DST-PORT,53,DIRECT")
-        lines.extend(process_rules(tun_apps, select))
+        lines.extend(process_rules(tun_apps, select, user_local=settings.get("_user_local")))
     if mode == "direct":
         rules, default = (), "DIRECT"
     else:

@@ -52,7 +52,34 @@ core_hash = hashlib.sha256((core_source / "mihomo.exe").read_bytes()).hexdigest(
     f"EXPECTED_SHA256 = {guard_hash!r}\nTUN_CORE_SHA256 = {core_hash!r}\n", encoding="ascii")
 datas.append((str(guard_exe), "."))
 
-a = Analysis([str(entry)], pathex=[str(guard_build)], binaries=[], datas=datas, hiddenimports=["antigravity_guard_digest"],
+# The elevated service may only launch its own embedded, hash-pinned worker.
+# Its entry point has no GUI, installer, or alternate executable arguments.
+worker_analysis = Analysis([str(entry.with_name("antigravity_service_worker.py"))],
+                  pathex=[str(guard_build)], binaries=[], datas=[(str(ssl_data), ".")] if ssl_data.is_file() else [],
+                  hiddenimports=["antigravity_guard_digest"], excludes=["tkinter", "antigravity_tun_service"])
+worker_pyz = PYZ(worker_analysis.pure)
+worker = EXE(worker_pyz, worker_analysis.scripts, worker_analysis.binaries, worker_analysis.datas, [],
+             name="AntiWall.TunWorker", debug=False, strip=False, upx=False, console=True)
+worker_path = Path(CONF["distpath"]) / "AntiWall.TunWorker.exe"
+service_source = guard_build / "ServiceBuild.cs"
+service_exe = guard_build / "AntiWallService.exe"
+hashes = dict(Version=version, CoreHash=core_hash,
+              WorkerHash=hashlib.sha256(worker_path.read_bytes()).hexdigest(),
+              CountryHash=hashlib.sha256((core_source / "Country.mmdb").read_bytes()).hexdigest(),
+              GeoHash=hashlib.sha256((core_source / "geosite.dat").read_bytes()).hexdigest())
+service_source.write_text("internal static class ServiceBuild {\n" + "".join(
+    f'internal const string {k} = "{v}";\n' for k, v in hashes.items()) + "}\n", encoding="ascii")
+subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/optimize+",
+                "/r:System.ServiceProcess.dll", "/main:AntiWallService",
+                "/resource:" + str(worker_path) + ",AntiWallWorker", "/out:" + str(service_exe),
+                str(service_source), str(entry.with_name("AntiWallService.cs")),
+                str(entry.with_name("AntiWallServiceSetup.cs"))], check=True, timeout=45)
+service_hash = hashlib.sha256(service_exe.read_bytes()).hexdigest()
+(guard_build / "antigravity_service_digest.py").write_text(f"SERVICE_SHA256 = {service_hash!r}\n", encoding="ascii")
+datas.append((str(service_exe), "."))
+
+a = Analysis([str(entry)], pathex=[str(guard_build)], binaries=[], datas=datas,
+             hiddenimports=["antigravity_guard_digest", "antigravity_service_digest"],
              hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False)
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name=build_name, version=version_info, icon=str(brand["ICON_PATH"]),

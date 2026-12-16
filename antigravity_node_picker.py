@@ -31,6 +31,8 @@ from antigravity_traffic import TrafficMonitor
 from antigravity_traffic_panel import TrafficPanel
 from antigravity_tray import TrayIcon, restore_existing, set_taskbar_identity
 from antigravity_tun_session import TunHandshakeError
+from antigravity_service_panel import ServicePanel
+import antigravity_tun_service as tun_service
 
 
 def choice_file():
@@ -542,7 +544,7 @@ def configure_theme(root):
 
 
 class PathSettingsDialog(tk.Toplevel):
-    def __init__(self, owner, on_saved, focus_client=None):
+    def __init__(self, owner, on_saved, focus_client=None, *, tun_active=False, on_change=None):
         super().__init__(owner)
         self.iconbitmap(str(ICON_PATH))
         self.title("设置")
@@ -585,16 +587,23 @@ class PathSettingsDialog(tk.Toplevel):
         ttk.Label(form, textvariable=self.notice, style="Muted.TLabel", wraplength=490).grid(
             row=5, column=0, columnspan=3, sticky="w")
         actions = ttk.Frame(form)
-        actions.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        self.service_panel = ServicePanel(form, tun_active=tun_active, on_change=on_change or (lambda: None))
+        self.service_panel.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(6, 8))
+        actions.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         ttk.Button(actions, text="配置文件夹", command=self.open_folder).pack(side="left")
-        ttk.Button(actions, text="保存设置", style="Primary.TButton", command=self.save).pack(side="right")
-        ttk.Button(actions, text="取消", command=self.destroy).pack(side="right", padx=6)
-        self.bind("<Escape>", lambda event: self.destroy())
+        ttk.Button(actions, text="保存路径", style="Primary.TButton", command=self.save).pack(side="right")
+        ttk.Button(actions, text="关闭", command=self.dismiss).pack(side="right", padx=6)
+        self.protocol("WM_DELETE_WINDOW", self.dismiss)
+        self.bind("<Escape>", lambda event: self.dismiss())
         self.resizable(True, False)
         self.update_idletasks()
-        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
+        self.minsize(max(600, self.winfo_reqwidth()), self.winfo_reqheight())
         self.tk.call("tk::PlaceWindow", self._w, "widget", owner._w)
         self.grab_set()
+
+    def dismiss(self):
+        if not self.service_panel.busy:
+            self.destroy()
 
     def browse(self, client):
         current = self.paths[client].get().strip()
@@ -612,6 +621,8 @@ class PathSettingsDialog(tk.Toplevel):
             self.notice.set(str(exc))
 
     def save(self):
+        if self.service_panel.busy:
+            return
         values = {client: field.get().strip() for client, field in self.paths.items()}
         try:
             save_app_paths({client: "" if path == self.automatic[client] else path
@@ -955,15 +966,23 @@ class Picker:
             return
         mode = {"direct": "直连", "rule": "规则", "global": "全局"}[self.system["mode"]]
         destination = "直接连接" if self.system["mode"] == "direct" else " / ".join(choice)
+        try:
+            service_mode = tun_service.enabled()
+        except (ValueError, OSError) as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+            return
+        activation = ("将由已安装的 TUN 服务开启，无需再次授权。" if service_mode else
+                      "便携模式将请求 Windows 管理员授权。")
         if not messagebox.askyesno(
                 APP_NAME, f"开启 TUN 虚拟网卡？\n\n模式为{mode}，默认出口为{destination}。\n"
                 "TUN 会修改本机路由，接管更多程序的 TCP 和 UDP 流量。已开启的应用按进程优先分流。\n"
                 "常用私网地址已排除。公司有其他内网网段时，请先在「选项」里添加。\n\n"
-                "请先关闭其他 VPN 或 TUN。继续后 Windows 将请求管理员授权，退出时会释放网卡。",
+                f"请先关闭其他 VPN 或 TUN。{activation}退出时会释放网卡。",
                 parent=self.root, default=messagebox.NO):
             return
         self.system["tun_pending"] = True
-        self.send("tun_enable", choice, "正在检查路由并申请 TUN 的管理员权限…")
+        self.send("tun_enable", choice, "正在检查路由并连接 TUN 服务…" if service_mode else
+                  "正在检查路由并申请 TUN 的管理员权限…")
 
     def open_log(self):
         path = config_dir() / "logs" / LOG_FILENAME
@@ -987,7 +1006,9 @@ class Picker:
             return
         if not (self.closing or self.busy):
             self.dialog = PathSettingsDialog(self.root, lambda: self.send(
-                "refresh_paths", None, "正在更新应用路径…"), focus_client)
+                "refresh_paths", None, "正在更新应用路径…"), focus_client,
+                tun_active=bool(self.system.get("tun_enabled")),
+                on_change=lambda: self.status.set("TUN 启动方式已更新，下次开启时生效。"))
 
     def edit_application(self, client=None):
         if client in CLIENT_NAMES:
@@ -1230,6 +1251,10 @@ class Picker:
             self.tray = None
 
     def close(self):
+        if (isinstance(self.dialog, PathSettingsDialog) and self.dialog.winfo_exists()
+                and self.dialog.service_panel.busy):
+            self.restore_window()
+            return
         if self.stopped:
             self.root.destroy()
         elif not self.closing:
@@ -1375,6 +1400,8 @@ class Picker:
 
 def main():
     import sys
+    if len(sys.argv) >= 2 and sys.argv[1] == "--tun-service-setup":
+        raise SystemExit(tun_service.setup_main(*sys.argv[2:]) if len(sys.argv) == 4 else 11)
     if len(sys.argv) >= 2 and sys.argv[1] == "--tun-worker":
         from antigravity_tun_session import worker_main
         raise SystemExit(worker_main(*sys.argv[2:]) if len(sys.argv) == 5 else 2)

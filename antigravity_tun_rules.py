@@ -68,12 +68,13 @@ def _literal(value):
     return re.escape(value).replace(",", r"\x2c")
 
 
-def _first_run_patterns(main, files):
+def _first_run_patterns(main, files, user_local=None):
     """CUA may unpack its first cache only after the proxy has already started."""
-    if not os.environ.get("LOCALAPPDATA"):
+    local = user_local or os.environ.get("LOCALAPPDATA")
+    if not local:
         return
     source = PureWindowsPath(main).parent / "resources/cua_node/bin"
-    cache = PureWindowsPath(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/runtimes/cua_node"
+    cache = PureWindowsPath(local) / "OpenAI/Codex/runtimes/cua_node"
     installed = {PureWindowsPath(file) for file in files}
     for name in _CUA_FILES:
         if source / name in installed:
@@ -126,7 +127,7 @@ def _pattern(client, path):
     return None
 
 
-def process_rules(mapping, select, *, conflicts=None):
+def process_rules(mapping, select, *, conflicts=None, user_local=None):
     """Generate ordered rules; ambiguous mappings must never silently pick the first app."""
     def conflict(message, first, second):
         if conflicts is None:
@@ -163,7 +164,7 @@ def process_rules(mapping, select, *, conflicts=None):
             else:
                 result.append(f"PROCESS-PATH,{path},{target}")
         if client == "codex":
-            for regex in _first_run_patterns(files[0], files):
+            for regex in _first_run_patterns(files[0], files, user_local):
                 add_regex(client, regex, target)
     for client, regex in expressions.values():
         matches = re.compile(regex).fullmatch

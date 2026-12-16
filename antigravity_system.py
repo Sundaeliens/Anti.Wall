@@ -215,7 +215,7 @@ class SystemProxy:
             self.tun, self.settings = tun, settings
             stack.pop_all()
         self.journal.event("tun", "已开启 · " + MODES[settings["mode"]], choice=self.choice(settings),
-                           detail=f"进程分流应用数={len(processes)}")
+                           detail=("服务模式" if tun.service else "便携模式") + f" · 进程分流应用数={len(processes)}")
 
     def disable_tun(self):
         if self.tun:
