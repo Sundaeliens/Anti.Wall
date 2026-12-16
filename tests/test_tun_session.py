@@ -1,15 +1,18 @@
 """Windows TUN control channel. Real loopback sockets, no UAC or adapter changes."""
 
 from contextlib import contextmanager
+import ctypes
 import hashlib
 import os
 from pathlib import Path
+from queue import Queue
 import socket
 import struct
+import sys
 import tempfile
 from threading import Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if os.name == "nt":
     import antigravity_tun_session as session
@@ -26,6 +29,118 @@ def _pair():
             with gui:
                 gui.settimeout(3)
                 yield gui, helper
+
+
+@unittest.skipUnless(os.name == "nt", "Windows TUN worker handshake")
+class TunHandshakeTests(unittest.TestCase):
+    ticket = "a" * 64
+
+    def test_long_and_short_windows_executable_paths(self):
+        original = Path(sys.executable)
+        if len(original.drive) == 2:
+            self.assertTrue(session._same_program(Path("\\\\?\\" + str(original)), original))
+        buf = ctypes.create_unicode_buffer(32768)
+        if ctypes.windll.kernel32.GetShortPathNameW(str(original), buf, len(buf)):
+            self.assertTrue(session._same_program(Path(buf.value), original))
+        with tempfile.TemporaryDirectory() as folder:
+            other = Path(folder) / original.name
+            other.touch()
+            self.assertFalse(session._same_program(other, original))
+
+    def test_success_requires_exact_session_program_socket_and_ticket(self):
+        with _pair() as (gui, helper), patch.object(ctypes.windll.shell32, "IsUserAnAdmin", return_value=1):
+            self.assertEqual(session._worker_handshake(helper, os.getpid(), self.ticket), 0)
+            session._read_handshake(gui, self.ticket)
+
+    def test_helper_only_sends_fixed_codes_on_rejection(self):
+        for admin, failure, code, status in [
+                (0, None, "ADMIN", 3),
+                (1, session.TunHandshakeError("IMAGE-QUERY", 5), "IMAGE-QUERY", 5),
+                (1, OSError("subscription secret"), "VERIFY", 5)]:
+            with self.subTest(code=code), _pair() as (gui, helper), \
+                    patch.object(ctypes.windll.shell32, "IsUserAnAdmin", return_value=admin), \
+                    patch.object(session, "_verify_parent", side_effect=failure) as verify:
+                self.assertEqual(session._worker_handshake(helper, os.getpid(), self.ticket), status)
+                if not admin:
+                    verify.assert_not_called()
+                self.assertEqual(session._receive(gui),
+                                 {"handshake_error": code, "winerror": 5 if code == "IMAGE-QUERY" else None})
+
+    def test_malformed_or_unauthenticated_frames_never_authorize_or_echo_data(self):
+        for payload, code in [
+                ({"handshake_error": "PEER", "winerror": "sensitive"}, "PEER"),
+                ({"handshake_error": "sensitive", "winerror": 5}, "REPLY"),
+                ({"handshake_error": "PEER", "winerror": 0, "ticket": self.ticket}, "REPLY"),
+                ({"ticket": "sensitive"}, "TICKET"), ({"ticket": []}, "REPLY"),
+                ({"ticket": "秘密"}, "REPLY"), ([], "REPLY"), ("x" * 600, "REPLY"), (None, "EOF")]:
+            with self.subTest(code=code), _pair() as (gui, helper):
+                if payload is None:
+                    helper.shutdown(socket.SHUT_WR)
+                else:
+                    session._send(helper, payload)
+                with self.assertRaises(session.TunHandshakeError) as result:
+                    session._read_handshake(gui, self.ticket)
+                self.assertEqual(result.exception.code, code)
+                self.assertNotIn("sensitive", str(result.exception))
+                self.assertNotIn(self.ticket, str(result.exception))
+
+    def test_session_mismatch_and_query_error_stop_before_pairing(self):
+        with _pair() as (_, helper), patch.object(session, "_WindowsTables") as factory:
+            api = factory.return_value
+            api.session = 1
+            api.session_of.return_value = 2
+            with self.assertRaisesRegex(session.TunHandshakeError, "TUN-SESSION]"):
+                session._verify_parent(helper, os.getpid())
+            api.open_process.assert_not_called()
+            api.session_of.return_value = 1
+            api.image_path.side_effect = ctypes.WinError(5)
+            with self.assertRaisesRegex(session.TunHandshakeError, "TUN-IMAGE-QUERY.*WinError 5"):
+                session._verify_parent(helper, os.getpid())
+            api.close.assert_called_once_with(api.open_process.return_value)
+            api.connections.assert_not_called()
+
+    def test_pending_tcp_pair_retries_but_never_accepts_unmatched_peers(self):
+        with _pair() as (_, helper), patch.object(session.time, "sleep"):
+            api = Mock()
+            # Return empty samples twice, then delegate to the actual IPv4 table.
+            def read(*args, **kwargs):
+                if api.connections.call_count == 3:
+                    session._WindowsTables().connections(*args, **kwargs)
+            api.connections.side_effect = read
+            session._verify_peer(api, helper, os.getpid())
+            self.assertEqual(api.connections.call_count, 3)
+            with self.assertRaisesRegex(session.TunHandshakeError, "TUN-PEER"):
+                session._verify_peer(api, helper, os.getpid())
+            api.connections.side_effect = ctypes.WinError(50)
+            with self.assertRaisesRegex(session.TunHandshakeError, "TUN-TCP-TABLE.*WinError 50"):
+                session._verify_peer(api, helper, os.getpid())
+
+    def test_picker_and_log_report_same_worker_error_without_secrets(self):
+        from antigravity_brand import APP_TITLE
+        from antigravity_node_picker import serve
+        from antigravity_subscriptions import SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = SubscriptionStore(data_dir=root, verge_dir=root / "no-verge")
+            commands, events = Queue(), Queue()
+            commands.put(("tun_enable", None))
+            commands.put(("tun_enable", None))
+            commands.put(("close", None))
+            with patch("antigravity_subscriptions.SubscriptionStore", return_value=store), \
+                    patch("antigravity_node_picker.read_choice", return_value=None), \
+                    patch("antigravity_routes.configured_app_path", return_value=None), \
+                    patch("antigravity_system.SystemProxy.enable_tun",
+                          side_effect=[session.TunHandshakeError("TCP-TABLE", 50), ValueError("sensitive")]):
+                serve(commands, events)
+            log = (root / "logs" / "antiwall.log").read_text("utf-8")
+            failures = [event for event in events.queue if event[0] == "failed"]
+            self.assertEqual(len(failures), 2)
+            self.assertIn("TUN-TCP-TABLE", failures[0][-1])
+            self.assertIn("WinError 50", failures[0][-1])
+            self.assertIn(failures[0][-1], log)
+            self.assertIn(APP_TITLE, log)
+            self.assertNotIn("sensitive", log)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows TUN control channel")

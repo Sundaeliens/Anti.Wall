@@ -6,7 +6,9 @@ import hashlib
 import shutil
 import subprocess
 from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
 from PyInstaller.config import CONF
+from PyInstaller.utils.win32 import versioninfo as vi
 
 
 entry = Path(SPECPATH) / "antigravity_node_picker.py"
@@ -16,6 +18,21 @@ for name in core_files:
     if not (core_source / name).is_file():
         raise FileNotFoundError(f"请将 ANTIWALL_CORE_DIR 指向含 {name} 的便携内核目录。")
 brand = runpy.run_path(str(entry.with_name("antigravity_brand.py")))
+version = brand["APP_VERSION"]
+build_name = brand["BUILD_NAME"]
+version_numbers = tuple(map(int, version.split("."))) + (0,)
+notes = entry.with_name("Anti.Wall-版本记录.txt")
+if len(version_numbers) != 4 or not notes.read_text(encoding="utf-8-sig").startswith(brand["APP_TITLE"] + " "):
+    raise ValueError("请先在 Anti.Wall-版本记录.txt 顶部补充当前版本说明。")
+version_info = vi.VSVersionInfo(
+    ffi=vi.FixedFileInfo(filevers=version_numbers, prodvers=version_numbers),
+    kids=[vi.StringFileInfo([vi.StringTable("080404B0", [
+        vi.StringStruct("FileDescription", brand["APP_TITLE"]),
+        vi.StringStruct("FileVersion", version),
+        vi.StringStruct("OriginalFilename", build_name + ".exe"),
+        vi.StringStruct("ProductName", brand["APP_NAME"]),
+        vi.StringStruct("ProductVersion", version),
+    ])]), vi.VarFileInfo([vi.VarStruct("Translation", [0x0804, 1200])])])
 # This Python distribution's ssl module loads this PEM next to ssl.py,
 # including when urllib builds its default opener for a plain HTTP URL.
 ssl.create_default_context()
@@ -38,10 +55,19 @@ datas.append((str(guard_exe), "."))
 a = Analysis([str(entry)], pathex=[str(guard_build)], binaries=[], datas=datas, hiddenimports=["antigravity_guard_digest"],
              hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False)
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name=brand["APP_NAME"], icon=str(brand["ICON_PATH"]),
+exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name=build_name, version=version_info, icon=str(brand["ICON_PATH"]),
           debug=False, strip=False, upx=False, console=False)
 core_out = Path(CONF["distpath"]) / "core"
 core_out.mkdir(parents=True, exist_ok=True)
 if core_out.resolve() != core_source.resolve():
     for name in core_files:
         shutil.copy2(core_source / name, core_out / name)
+
+# Only release files are allowed in a portable archive, even if the chosen
+# output directory already has a personal config, providers, or logs.
+dist = Path(CONF["distpath"])
+with ZipFile(dist / (build_name + "-无配置.zip"), "w", compression=ZIP_DEFLATED) as archive:
+    archive.write(dist / (build_name + ".exe"), build_name + ".exe")
+    archive.write(notes, notes.name)
+    for name in core_files:
+        archive.write(core_out / name, "core/" + name)

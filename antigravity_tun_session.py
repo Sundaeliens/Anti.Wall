@@ -25,6 +25,35 @@ from antigravity_tun_status import check_conflicts, tun_ready
 
 _MAX_MESSAGE = 8 * 1024 * 1024
 
+# Only these fixed messages and numeric Windows codes may cross the
+# unauthenticated channel or appear in the connection log.
+_HANDSHAKE_ERRORS = {
+    "UAC": "Windows 管理员授权已取消。请重新开启 TUN 并确认授权。",
+    "LAUNCH": "Windows 未能启动 TUN 助手。请确认 EXE 可以从本机目录运行。",
+    "LISTEN": "无法建立本机 127.0.0.1 控制端口。",
+    "CALLBACK": "等待 25 秒仍未收到助手连接。请检查授权及助手是否被阻止启动。",
+    "ADMIN": "TUN 助手未获得管理员权限。请检查 Windows 授权。",
+    "SESSION-QUERY": "无法查询主程序或助手的 Windows 登录会话。",
+    "SESSION": "主程序与助手的 Windows 会话不同。请在同一桌面会话中重试。",
+    "IMAGE-QUERY": "无法读取或核对主程序文件路径。请将整包解压到本机可读目录。",
+    "IMAGE": "主程序与助手的 EXE 路径不一致。请从托盘退出旧版，再启动同一目录的新版。",
+    "TCP-TABLE": "Windows 本机 IPv4 连接表读取失败。",
+    "PEER": "多次查询仍无法确认本机控制连接两端的端口和进程归属。",
+    "VERIFY": "助手校验主程序时发生异常，已停止启动。",
+    "EOF": "收到本机连接，但在返回校验结果前连接已断开。",
+    "TIMEOUT": "本机连接已建立，等待助手校验结果超时。",
+    "REPLY": "助手返回的握手消息格式无效。",
+    "TICKET": "助手身份校验未通过。请从托盘退出旧版后重试。",
+}
+
+
+class TunHandshakeError(RuntimeError):
+    def __init__(self, code, winerror=None):
+        self.code = code
+        self.winerror = winerror if type(winerror) is int and 0 < winerror <= 0xffffffff else None
+        extra = f" (WinError {self.winerror})" if self.winerror else ""
+        super().__init__(f"[TUN-{code}]{extra} {_HANDSHAKE_ERRORS[code]}")
+
 
 def _send(sock, payload):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -43,9 +72,9 @@ def _read(sock, size):
     return bytes(result)
 
 
-def _receive(sock):
+def _receive(sock, *, limit=None):
     length, = struct.unpack("!I", _read(sock, 4))
-    if not 0 < length <= _MAX_MESSAGE:
+    if not 0 < length <= (limit or _MAX_MESSAGE):
         raise ValueError("TUN 控制消息长度异常。")
     return json.loads(_read(sock, length))
 
@@ -61,20 +90,107 @@ def _start_worker(port, ticket):
                         wintypes.LPCWSTR, ctypes.c_int]
     execute.restype = ctypes.c_void_p
     args = subprocess.list2cmdline(["--tun-worker", str(os.getpid()), str(port), ticket])
+    ctypes.set_last_error(0)
     result = execute(None, "runas", sys.executable, args, str(Path(sys.executable).parent), 0)
     if not result or result <= 32:
-        raise RuntimeError("未获得管理员授权或无法启动 TUN 助手。")
+        error = ctypes.get_last_error()
+        raise TunHandshakeError("UAC" if error == 1223 else "LAUNCH", error)
+
+
+def _same_program(actual, expected):
+    if actual == expected:
+        return True
+    # Only one process may use an 8.3 name or the extended DOS prefix.
+    # An equal basename or a different hard link is not sufficient.
+    def canonical(path):
+        resolved = path.resolve(strict=True)
+        if re.fullmatch(r"\\\\\?\\[a-zA-Z]:", resolved.drive):
+            return Path(str(resolved)[4:])
+        return resolved
+
+    return canonical(actual) == canonical(expected) and actual.samefile(expected)
 
 
 def _verify_parent(sock, parent):
-    tables = _WindowsTables()
-    if not tables.matches_image(parent, None, Path(sys.executable), None):
-        raise RuntimeError("TUN 主程序身份校验失败。")
-    peers = {}
-    tables.connections({os.getpid()}, {parent}, peers)
-    server = (os.getpid(), ipaddress.ip_address("127.0.0.1"), sock.getpeername()[1])
-    if peers.get(server) != parent:
-        raise RuntimeError("无法确认 TUN 连接来自本次启动的程序。")
+    try:
+        tables = _WindowsTables()
+        if tables.session is None:
+            raise TunHandshakeError("SESSION-QUERY", ctypes.get_last_error())
+        session = tables.session_of(parent)
+        if session is None:
+            raise TunHandshakeError("SESSION-QUERY", ctypes.get_last_error())
+        if session != tables.session:
+            raise TunHandshakeError("SESSION")
+    except OSError as exc:
+        raise TunHandshakeError("SESSION-QUERY", exc.winerror) from exc
+
+    handle = tables.open_process(0x1000, False, parent)
+    if not handle:
+        raise TunHandshakeError("IMAGE-QUERY", ctypes.get_last_error())
+    try:
+        try:
+            matched = _same_program(tables.image_path(handle), Path(sys.executable))
+        except (OSError, RuntimeError) as exc:
+            raise TunHandshakeError("IMAGE-QUERY", getattr(exc, "winerror", None)) from exc
+        if not matched:
+            raise TunHandshakeError("IMAGE")
+        _verify_peer(tables, sock, parent)
+    finally:
+        tables.close(handle)
+
+
+def _verify_peer(tables, sock, parent):
+    # The callback is always IPv4. Pin the exact source port as well as
+    # the destination. Allow a short delay for both TCP rows to appear.
+    loopback = ipaddress.ip_address("127.0.0.1")
+    client = os.getpid()
+    try:
+        local = (loopback, sock.getsockname()[1])
+        server = (client, loopback, sock.getpeername()[1])
+        for delay in (0, .03, .06, .1, .15, .2):
+            if delay:
+                time.sleep(delay)
+            peers = {}
+            tables.connections({client}, {parent}, peers, local_endpoint=local)
+            if peers.get(server) == parent:
+                return
+    except (OSError, ValueError) as exc:
+        raise TunHandshakeError("TCP-TABLE", getattr(exc, "winerror", None)) from exc
+    raise TunHandshakeError("PEER")
+
+
+def _worker_handshake(sock, parent, ticket):
+    try:
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise TunHandshakeError("ADMIN")
+        _verify_parent(sock, parent)
+    except Exception as exc:
+        error = exc if isinstance(exc, TunHandshakeError) else TunHandshakeError("VERIFY")
+        _send(sock, {"handshake_error": error.code, "winerror": error.winerror})
+        return 3 if error.code == "ADMIN" else 5
+    _send(sock, {"ticket": ticket})
+    return 0
+
+
+def _read_handshake(sock, ticket):
+    try:
+        reply = _receive(sock, limit=512)
+    except TimeoutError as exc:
+        raise TunHandshakeError("TIMEOUT", getattr(exc, "winerror", None)) from exc
+    except OSError as exc:
+        raise TunHandshakeError("EOF", getattr(exc, "winerror", None)) from exc
+    except ValueError as exc:
+        raise TunHandshakeError("REPLY") from exc
+    if isinstance(reply, dict):
+        code = reply.get("handshake_error")
+        if (set(reply) == {"handshake_error", "winerror"} and isinstance(code, str)
+                and code in _HANDSHAKE_ERRORS):
+            raise TunHandshakeError(code, reply["winerror"])
+        if set(reply) == {"ticket"} and isinstance(reply["ticket"], str) and reply["ticket"].isascii():
+            if not secrets.compare_digest(reply["ticket"], ticket):
+                raise TunHandshakeError("TICKET")
+            return
+    raise TunHandshakeError("REPLY")
 
 
 def _profiles(files):
@@ -160,11 +276,10 @@ def worker_main(parent, port, ticket):
     if not getattr(sys, "frozen", False) or not re.fullmatch("[a-f0-9]{64}", ticket):
         return 2
     try:
-        if not ctypes.windll.shell32.IsUserAnAdmin():
-            return 3
         with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as sock:
-            _verify_parent(sock, int(parent))
-            _send(sock, {"ticket": ticket})
+            failure = _worker_handshake(sock, int(parent), ticket)
+            if failure:
+                return failure
             sock.settimeout(35)
             try:
                 with pinned_engine():
@@ -191,20 +306,24 @@ class TunSession:
         with pinned_engine():
             self.image = _CORE_IMAGES.get(core_dir() / "mihomo.exe")
             with socket.socket() as listener:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                listener.bind(("127.0.0.1", 0))
-                listener.listen(2)
+                try:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen(2)
+                except OSError as exc:
+                    raise TunHandshakeError("LISTEN", exc.winerror) from exc
                 ticket = secrets.token_hex(32)
                 _start_worker(listener.getsockname()[1], ticket)
                 listener.settimeout(25)
                 try:
                     sock, _ = listener.accept()
                 except TimeoutError:
-                    raise RuntimeError("TUN 助手未就绪，请检查管理员授权后重试。") from None
+                    raise TunHandshakeError("CALLBACK") from None
+                except OSError as exc:
+                    raise TunHandshakeError("LISTEN", exc.winerror) from exc
                 try:
                     sock.settimeout(8)
-                    if not secrets.compare_digest(_receive(sock).get("ticket", ""), ticket):
-                        raise RuntimeError("无法验证 TUN 助手。")
+                    _read_handshake(sock, ticket)
                     self.sock = sock
                 except BaseException:
                     sock.close()

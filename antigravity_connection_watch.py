@@ -117,6 +117,13 @@ class _WindowsTables:
         value = w.DWORD()
         return value.value if self.session_id(pid, ctypes.byref(value)) else None
 
+    def image_path(self, handle):
+        length = w.DWORD(32768)
+        image = ctypes.create_unicode_buffer(length.value)
+        if not self.query_path(handle, 0, image, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return Path(image.value)
+
     def matches_image(self, pid, client, path, family):
         if self.session is None or self.session_of(pid) != self.session:
             return False
@@ -124,11 +131,10 @@ class _WindowsTables:
         if not handle:
             return False
         try:
-            length = w.DWORD(32768)
-            image = ctypes.create_unicode_buffer(length.value)
-            if not self.query_path(handle, 0, image, ctypes.byref(length)):
+            try:
+                actual = self.image_path(handle)
+            except OSError:
                 return False
-            actual = Path(image.value)
             if actual == path:
                 return True
             if not family or actual.parent.name.lower() != "app" or actual.name.lower() not in _GUI_NAMES[client]:
@@ -139,10 +145,12 @@ class _WindowsTables:
         finally:
             self.close(handle)
 
-    def connections(self, pids, proxy_pids=(), peer_pids=None):
+    def connections(self, pids, proxy_pids=(), peer_pids=None, *, local_endpoint=None):
         result = set()
         local_clients, local_proxies = {}, {}
-        for family, row_type in ((socket.AF_INET, _Tcp4), (socket.AF_INET6, _Tcp6)):
+        for version, family, row_type in ((4, socket.AF_INET, _Tcp4), (6, socket.AF_INET6, _Tcp6)):
+            if local_endpoint is not None and version != local_endpoint[0].version:
+                continue
             size = w.DWORD()
             buffer = None
             for _ in range(5):
@@ -179,9 +187,9 @@ class _WindowsTables:
                     local_ip = ipaddress.ip_address(bytes(row.local))
                     if local_ip.version == 6 and local_ip.ipv4_mapped:
                         local_ip = local_ip.ipv4_mapped
-                    local = (local_ip, row.local_port)
-                    remote = (address, row.remote_port)
-                    if row.pid in pids:
+                    local = (local_ip, socket.ntohs(row.local_port & 0xffff))
+                    remote = endpoint[1:]
+                    if row.pid in pids and (local_endpoint is None or local == local_endpoint):
                         local_clients[local, remote] = endpoint
                     if row.pid in proxy_pids:
                         local_proxies[remote, local] = row.pid

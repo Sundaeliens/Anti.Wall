@@ -11,7 +11,7 @@ from time import perf_counter
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from antigravity_brand import APP_NAME, ICON_PATH
+from antigravity_brand import APP_NAME, APP_TITLE, ICON_PATH
 from antigravity_app_list import AppEditor, AppList
 from antigravity_settings import (config_dir, default_app_path, initialize_config,
                                   save_app_paths, stored_app_paths)
@@ -30,6 +30,7 @@ from antigravity_rules_dialog import RulesDialog
 from antigravity_traffic import TrafficMonitor
 from antigravity_traffic_panel import TrafficPanel
 from antigravity_tray import TrayIcon, restore_existing, set_taskbar_identity
+from antigravity_tun_session import TunHandshakeError
 
 
 def choice_file():
@@ -131,7 +132,7 @@ def serve(commands, events):
     protection = ClientProtection(store.data_dir, journal)
     reconnect = AutoReconnect()
     reported_log_error = ""
-    journal.event(None, "Anti.Wall 启动")
+    journal.event(None, "Anti.Wall 启动", detail=APP_TITLE)
     stopping = Event()
     batch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="node-test")
 
@@ -405,8 +406,11 @@ def serve(commands, events):
                 # Exception text can include subscription URLs or credentials.
                 target = data[0] if command in ("apply", "enable", "protection_set") else data
                 target = target if isinstance(target, str) and target in routes.ports else None
+                if command in ("tun_enable", "tun_disable"):
+                    target = "tun"
+                detail = str(exc) if isinstance(exc, TunHandshakeError) else type(exc).__name__
                 journal.event(target, "操作失败", port=routes.ports.get(target),
-                              detail=f"{command} ({type(exc).__name__})")
+                              detail=f"{command} ({detail})")
                 if command in ("guard_on", "guard_off", "protection_set"):
                     events.put(("protection", protection.states(), str(exc), command))
                     continue
@@ -748,7 +752,7 @@ class Picker:
         self.log_view = None
         self.stopped = False
         self.closing = False
-        root.title(APP_NAME)
+        root.title(APP_TITLE)
         root.iconbitmap(str(ICON_PATH))
         root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         root.bind("<Unmap>", self._on_unmap, add="+")
@@ -1177,7 +1181,7 @@ class Picker:
     def _ensure_tray(self):
         try:
             if self.tray is None:
-                self.tray = TrayIcon(self.root, APP_NAME, self.restore_window, self.close)
+                self.tray = TrayIcon(self.root, APP_TITLE, self.restore_window, self.close)
             return self.tray.ensure_visible()
         except OSError:
             return False
@@ -1330,7 +1334,7 @@ class Picker:
                 self.update_rows(pending)
             self.status.set(event[-1])
             if not self.hidden_to_tray:
-                messagebox.showerror(APP_NAME, event[-1], parent=self.root)
+                messagebox.showerror(APP_TITLE, event[-1], parent=self.root)
         self.controls()
 
     def poll(self):
@@ -1374,7 +1378,8 @@ def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "--tun-worker":
         from antigravity_tun_session import worker_main
         raise SystemExit(worker_main(*sys.argv[2:]) if len(sys.argv) == 5 else 2)
-    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser = argparse.ArgumentParser(description=APP_TITLE)
+    parser.add_argument("--version", action="version", version=APP_TITLE)
     parser.add_argument("--group", help="预选订阅名称")
     parser.add_argument("--node", help="预选节点名称")
     parser.add_argument("--tray", action="store_true", help="启动后最小化到通知区域")
