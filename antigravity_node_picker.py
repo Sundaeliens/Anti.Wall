@@ -522,6 +522,7 @@ def configure_theme(root):
     style.map("TCombobox", fieldbackground=[("readonly", white)], background=[("active", selected), ("pressed", selected)],
               arrowcolor=[("disabled", "#84a4c3")], bordercolor=[("focus", blue)],
               foreground=[("readonly", ink)], selectbackground=[("readonly", white)], selectforeground=[("readonly", ink)])
+    style.configure("NodeSearch.TEntry", padding=(5, 4))
     style.configure("TEntry", padding=5, fieldbackground=white, background=white,
                     bordercolor=edge, lightcolor=white, darkcolor=white, insertcolor=ink)
     style.map("TEntry", bordercolor=[("focus", blue)], lightcolor=[("focus", white)],
@@ -812,11 +813,7 @@ class Picker:
         panel.rowconfigure(1, weight=1)
         toolbar = ttk.Frame(panel)
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 9))
-        self.node_heading = tk.StringVar(root)
-        ttk.Label(toolbar, textvariable=self.node_heading, style="Section.TLabel").pack(side="left")
-        self.group_combo = ttk.Combobox(toolbar, state="readonly", width=10)
-        self.group_combo.pack(side="right", padx=(7, 0))
-        self.group_combo.bind("<<ComboboxSelected>>", lambda event: self.refresh_nodes())
+        self._build_node_filters(toolbar)
 
         table = ttk.Frame(panel)
         table.grid(row=1, column=0, sticky="nsew")
@@ -843,6 +840,7 @@ class Picker:
         self.single_button.pack(side="left")
         self.all_button.pack(side="left", padx=6)
         self.apply.pack(side="right")
+        ttk.Label(buttons, textvariable=self.node_matches, style="Muted.TLabel").pack(side="left", padx=6)
 
         self.progress = tk.StringVar(root)
         self.status = tk.StringVar(root, value="正在读取节点…")
@@ -859,8 +857,6 @@ class Picker:
         footer.rowconfigure(0, weight=1)
         status_label.bind("<Configure>", lambda event: status_label.configure(wraplength=max(1, event.width - 4)))
         ttk.Label(footer, textvariable=self.progress, style="Muted.TLabel").grid(row=0, column=1, sticky="e", padx=(7, 0))
-        self.group_combo.configure(values=("全部订阅",))
-        self.group_combo.current(0)
         self.controls()
         # Measure once with the current Windows fonts and scaling. Node names
         # and status updates must not resize the window or hide the controls.
@@ -902,6 +898,37 @@ class Picker:
         self.worker.start()
         root.after(80, self.poll)
 
+    def _build_node_filters(self, toolbar):
+        toolbar.columnconfigure(0, weight=1)
+        self.node_heading = tk.StringVar(toolbar)
+        ttk.Label(toolbar, textvariable=self.node_heading, style="Section.TLabel", width=1,
+                  anchor="w").grid(row=0, column=0, sticky="ew")
+        ttk.Label(toolbar, text="筛选节点", style="Muted.TLabel").grid(row=0, column=1, padx=7)
+        self.node_query = tk.StringVar(toolbar)
+        self.node_matches = tk.StringVar(toolbar)
+        self.search_entry = ttk.Entry(toolbar, textvariable=self.node_query, width=24, style="NodeSearch.TEntry")
+        self.search_entry.grid(row=0, column=2, sticky="ew")
+        self.clear_search = ttk.Button(toolbar, text="清空", width=5, padding=(5, 2),
+                                       command=self._clear_node_search, state="disabled")
+        self.clear_search.grid(row=0, column=3, sticky="ns", padx=6)
+        self.group_combo = ttk.Combobox(toolbar, state="readonly", width=10, values=("全部订阅",))
+        self.group_combo.grid(row=0, column=4)
+        self.group_combo.current(0)
+        self.group_combo.bind("<<ComboboxSelected>>", lambda event: self.refresh_nodes(reveal=True))
+        self.node_query.trace_add("write", lambda *_: self.refresh_nodes(reveal=True))
+        self.search_entry.bind("<Escape>", self._clear_node_search)
+        self.root.bind("<Control-f>", self._focus_node_search)
+
+    def _focus_node_search(self, event=None):
+        self.search_entry.focus_set()
+        self.search_entry.selection_range(0, "end")
+        return "break"
+
+    def _clear_node_search(self, event=None):
+        self.node_query.set("")
+        self.search_entry.focus_set()
+        return "break"
+
     def controls(self):
         available = not (self.busy or self.closing or self.stopped)
         selected = self.selected_row() is not None
@@ -912,7 +939,7 @@ class Picker:
         self.group_combo.configure(state="readonly" if available and self.catalog else "disabled")
         self.apply.configure(state="normal" if available and selected else "disabled")
         self.single_button.configure(state="normal" if available and selected and not self.waiting else "disabled")
-        self.all_button.configure(state="normal" if available and any(self.catalog.values()) and not self.waiting else "disabled")
+        self.all_button.configure(state="normal" if available and self.rows and not self.waiting else "disabled")
         self.node_heading.set("为系统代理与 TUN 选择节点" if self.client == "system" else
                               f"为 {self.apps[self.client]['name']} 选择节点")
         self.rules_button.configure(state="normal" if available else "disabled")
@@ -1064,7 +1091,7 @@ class Picker:
             return
         self.client = client
         self.group_combo.current(0)
-        self.refresh_nodes(reveal=True)
+        self.node_query.set("")  # Refresh both filters together and reveal this client's selection.
 
     def selected_row(self):
         rows = self.tree.selection()
@@ -1080,26 +1107,40 @@ class Picker:
 
     def refresh_nodes(self, reveal=False):
         filter_group = self.group_combo.get() if self.group_combo.current() > 0 else None
-        choices = [(group, node) for group, nodes in self.catalog.items()
-                   if filter_group is None or group == filter_group for node in nodes]
+        query = self.node_query.get()
+        terms = query.casefold().split()
+        self.clear_search.configure(state="normal" if query else "disabled")
         state = self.system if self.client == "system" else self.states[self.client]
         candidate = self.candidates.get(self.client) or state["choice"]
         position = self.tree.yview()[0]
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
         self.row_choices = {}
-        for choice in choices:
-            group, node = choice
-            self.rows[choice] = self.tree.insert("", "end", values=(node, group, self.delay_text(choice)),
-                                                  tags=self.delay_tags(choice))
-            self.row_choices[self.rows[choice]] = choice
+        for group, nodes in self.catalog.items():
+            if filter_group is not None and group != filter_group:
+                continue
+            group_name = group.casefold()
+            remaining = [term for term in terms if term not in group_name]
+            for node in nodes:
+                if remaining:
+                    name = node.casefold()
+                    if not all(term in name for term in remaining):
+                        continue
+                choice = (group, node)
+                row = self.tree.insert("", "end", values=(node, group, self.delay_text(choice)),
+                                       tags=self.delay_tags(choice))
+                self.rows[choice] = row
+                self.row_choices[row] = choice
+        filtered = bool(terms) or filter_group is not None
+        self.all_button.configure(text="筛选测速" if filtered else "全部测速")
+        match_text = f"匹配 {len(self.rows)} 个节点" if self.rows else "没有匹配的节点"
+        self.node_matches.set(match_text if filtered else "")
+        self.tree.yview_moveto(0 if reveal else position)
         if candidate and tuple(candidate) in self.rows:
             row = self.rows[tuple(candidate)]
             self.tree.selection_set(row)
             if reveal:
                 self.tree.see(row)
-        if not reveal:
-            self.tree.yview_moveto(position)
         self.controls()
 
     def toggle_client(self, client):
@@ -1174,7 +1215,7 @@ class Picker:
         if self.waiting or self.busy or self.stopped or self.closing:
             return
         if all_nodes:
-            choices = [(group, node) for group, nodes in self.catalog.items() for node in nodes]
+            choices = list(self.rows)
         else:
             choice = self.selected_row()
             choices = [choice] if choice else []
