@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from antigravity_app_list import AppEditor, AppList, _icon_pixels
 from antigravity_clients import default_client_path
-from antigravity_connection_watch import RouteAlert
+from antigravity_connection_watch import ConnectionInfo, RouteAlert
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Store application aliases")
@@ -48,16 +48,15 @@ class AppListUiTests(unittest.TestCase):
         self.root.update()
         row = listing.rows["app-7"]
         self.assertIn("等待", row.status["text"])
-        listing.render(apps, states, "app-7", observed={"app-7": "connected"})
+        sample = ConnectionInfo(("group", "node"), connected=True, last_connected=100)
+        listing.render(apps, states, "app-7", observed={"app-7": sample})
         self.root.update()
         self.assertIn("已连接", row.status["text"])
         self.assertGreater(listing.canvas.yview()[0], 0)
         view = listing.canvas.yview()
-        listing.render(apps, states, "app-7", observed={"app-7": "Clash :7897"})
-        self.assertIn("Clash", row.status["text"])
-        for alert in (RouteAlert("其他代理 + 公网"), RouteAlert("Anti.Wall :17896"),
+        for alert in (RouteAlert("Clash :7897"), RouteAlert("其他代理 + 公网"), RouteAlert("Anti.Wall :17896"),
                       RouteAlert("发现公网 TCP"), RouteAlert("公网 TCP·TUN 待核", True)):
-            listing.render(apps, states, "app-7", observed={"app-7": alert})
+            listing.render(apps, states, "app-7", observed={"app-7": sample._replace(alert=alert)})
             self.assertIn(alert.text, row.status["text"])
             self.assertEqual(row.status["fg"], "#9b5312" if alert.check_only else "#b42318")
         self.assertIs(listing.rows["app-7"], row)
@@ -69,6 +68,41 @@ class AppListUiTests(unittest.TestCase):
         self.assertFalse(listing.rows["app-1"].launch.instate(("!disabled",)))
         listing.render({}, {}, None)
         self.assertFalse(row.winfo_exists())
+
+    @patch("antigravity_app_list.messagebox.showinfo")
+    def test_status_priority_and_details_follow_the_active_choice(self, show):
+        listing = AppList(self.root, *([self.fail] * 5))
+        listing.pack(fill="x")
+        apps = {"editor": {"name": "编辑器", "port": 18005}}
+        states = {"editor": {"enabled": True, "choice": ("A", "node")}}
+        sample = ConnectionInfo(("A", "node"), last_connected=100)
+
+        def render(info, label):
+            listing.render(apps, states, "editor", observed={"editor": info})
+            self.root.update()
+            self.assertIn(label, listing.rows["editor"].status["text"])
+
+        render(sample, "空闲")
+        status = listing.rows["editor"].status
+        status.event_generate("<Button-1>")
+        show.assert_called_once()
+        details = show.call_args.args[1]
+        self.assertIn("127.0.0.1:18005", details)
+        self.assertIn("A / node", details)
+        self.assertIn("最近观察到专用连接", details)
+        render(sample._replace(sampling_failed=True), "采样失败")
+        recovery = sample._replace(connected=True, recovery="等待窗口就绪")
+        render(recovery, "接回中")
+        render(recovery._replace(alert=RouteAlert("发现公网 TCP")), "发现公网 TCP")
+        status.event_generate("<Button-1>")
+        self.assertIn("等待窗口就绪", show.call_args.args[1])
+        states["editor"]["choice"] = ("B", "node")
+        render(sample, "等待连接")
+        status.event_generate("<Button-1>")
+        self.assertIn("B / node", show.call_args.args[1])
+        self.assertNotIn("最近观察到专用连接", show.call_args.args[1])
+        states["editor"]["enabled"] = False
+        render(sample, "未开启")
 
     def test_editor_preserves_user_name_mode_and_values_after_failed_save(self):
         with patch("antigravity_app_list._ProgramScan") as scan_class:

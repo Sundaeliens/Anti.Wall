@@ -47,6 +47,45 @@ class WatchTests(unittest.TestCase):
         self.watch._next_poll = 0
         self.watch.poll(self.journal, self.ports, active_paths=active_paths, core_pids=core_pids)
 
+    def test_snapshot_history_is_scoped_to_an_active_listener_and_choice(self):
+        own = (10, ipaddress.ip_address("127.0.0.1"), 17899)
+        endpoints = set()
+
+        def connections(owners, proxies, peers):
+            peers[own] = 50
+            return endpoints
+
+        def poll(node="a", pid=50, enabled=True):
+            self.watch.poll(self.journal, self.ports, active_paths={"codex": None} if enabled else {},
+                            core_pids={"codex": pid}, choices={"codex": ("sub", node)})
+            return self.watch.snapshot(tun_active=False, recovery={}).get("codex")
+
+        self.api.connections.side_effect = connections
+        self.assertIsNone(poll().last_connected)
+        endpoints.add(own)
+        self.watch._next_poll = 0
+        connected = poll()
+        self.assertTrue(connected.connected)
+        self.assertIsNotNone(connected.last_connected)
+        endpoints.clear()
+        self.watch._next_poll = 0
+        self.assertEqual(poll(), connected._replace(connected=False))
+        self.api.processes.side_effect = OSError("failed")
+        self.journal.event.return_value = False
+        self.watch._next_poll = 0
+        self.assertEqual(poll(), connected._replace(connected=False, sampling_failed=True))
+        self.api.processes.side_effect = None
+        self.assertIsNone(poll("b").last_connected)
+        endpoints.add(own)
+        self.assertTrue(poll().connected)
+        endpoints.clear()
+        self.assertIsNone(poll(pid=51).last_connected)
+        endpoints.add(own)
+        self.assertTrue(poll().connected)
+        self.assertIsNone(poll(enabled=False))
+        endpoints.clear()
+        self.assertIsNone(poll().last_connected)
+
     def test_parallel_public_and_other_proxy_routes_clear_independently(self):
         loop = ipaddress.ip_address("127.0.0.1")
         own, other = (10, loop, 17899), (11, loop, 17896)

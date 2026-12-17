@@ -3,7 +3,6 @@
 import tkinter as tk
 from tkinter import ttk
 
-from antigravity_brand import ICON_PATH
 from antigravity_system import MODES, SYSTEM_PORT
 
 
@@ -26,7 +25,7 @@ class _Switch(tk.Canvas):
 
 
 class SystemPanel(ttk.Frame):
-    def __init__(self, parent, choose, toggle, change_mode, options, toggle_tun=None):
+    def __init__(self, parent, choose, toggle, change_mode, toggle_tun=None):
         super().__init__(parent, padding=(12, 5), style="Panel.TFrame")
         self.columnconfigure(5, weight=1)
         # Preserve space for the shared node at 125–150% in the fixed-width window.
@@ -58,10 +57,8 @@ class SystemPanel(ttk.Frame):
             button = ttk.Button(self, text=text, width=4, command=lambda m=mode: change_mode(m))
             button.grid(row=0, column=i+7, rowspan=2, padx=1)
             self.modes[mode] = button
-        self.options = ttk.Button(self, text="选项", width=5, command=options)
-        self.options.grid(row=0, column=10, rowspan=2, padx=(12, 0))
         if compact:
-            for button in (self.pick, *self.modes.values(), self.options):
+            for button in (self.pick, *self.modes.values()):
                 button.configure(width=-1, padding=(6, 5))
         self.available = False
         for widget in (title, self.node, self.group, self.state_label):
@@ -90,56 +87,37 @@ class SystemPanel(ttk.Frame):
         self.pick.configure(state=active, style="Primary.TButton" if selected else "TButton")
         for key, button in self.modes.items():
             button.configure(state=active, style="Primary.TButton" if state["mode"] == key else "TButton")
-        self.options.configure(state=active)
 
 
-class SystemOptions(tk.Toplevel):
-    def __init__(self, owner, submit, state):
-        super().__init__(owner)
-        self.title("系统代理选项")
-        self.iconbitmap(str(ICON_PATH))
-        self.transient(owner)
-        self.resizable(False, False)
-        self.submit = submit
-        body = ttk.Frame(self, padding=18)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="系统代理选项", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(body, text=f"Windows 系统代理端口为 127.0.0.1:{SYSTEM_PORT}，可与 TUN 分别开关。\n"
+class SystemOptions(ttk.Frame):
+    def __init__(self, owner, state):
+        super().__init__(owner, padding=(14, 10))
+        ttk.Label(self, text="启动与分流", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(self, text=f"Windows 系统代理端口为 127.0.0.1:{SYSTEM_PORT}，可与 TUN 分别开关。\n"
                   "TUN 仅手动开启，与系统代理共用节点、模式和内网例外。\n"
                   "系统入口优先应用生效的域名规则，再按已开启应用的路径分流。\n"
                   "直连模式仍保留应用分流。使用同一程序路径的其他工具也会受影响。",
-                  style="Muted.TLabel").pack(anchor="w", pady=(4, 12))
+                  style="Muted.TLabel").pack(anchor="w", pady=(4, 6))
         self.flags = {}
         for key, text in (("autostart", "登录 Windows 后启动 Anti.Wall 并收起至托盘"),
                           ("auto_enable", "启动 Anti.Wall 时开启系统代理（已有其他代理时跳过）"),
                           ("domestic", "规则模式下，未匹配域名和应用规则的国内域名和国内 IP 直连")):
             var = tk.BooleanVar(self, value=state[key])
             self.flags[key] = var
-            ttk.Checkbutton(body, text=text, variable=var).pack(anchor="w", pady=4)
-        ttk.Separator(body).pack(fill="x", pady=12)
-        ttk.Label(body, text="额外直连的内网地址", style="Section.TLabel").pack(anchor="w")
-        ttk.Label(body, text="每行一个域名、IP 或 CIDR 网段，如 corp.example 或 10.1.0.0/16。\n"
+            ttk.Checkbutton(self, text=text, variable=var).pack(anchor="w", pady=3)
+        ttk.Separator(self).pack(fill="x", pady=8)
+        ttk.Label(self, text="额外直连的内网地址", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(self, text="每行一个域名、IP 或 CIDR 网段，如 corp.example 或 10.1.0.0/16。\n"
                   "域名包含子域名。本机和常用私网地址已内置，例外在全局模式下仍生效。",
                   style="Muted.TLabel").pack(anchor="w", pady=(4, 7))
-        self.text = tk.Text(body, width=51, height=5, wrap="none", relief="flat", highlightthickness=1,
+        self.text = tk.Text(self, width=51, height=4, wrap="none", relief="flat", highlightthickness=1,
                             highlightbackground="#bad7f5", font=("Microsoft YaHei UI", 10), padx=6, pady=5)
         self.text.pack(fill="x")
         self.text.insert("1.0", "\n".join(state["bypass"]))
-        ttk.Label(body, text="关闭系统代理或退出程序时恢复原设置。最小化到托盘会继续运行。",
+        ttk.Label(self, text="关闭系统代理或退出程序时恢复原设置。最小化到托盘会继续运行。",
                   style="Muted.TLabel").pack(anchor="w", pady=(8, 4))
-        self.status = ttk.Label(body, text="", foreground="#a33428", wraplength=455)
-        self.status.pack(fill="x")
-        self.save = ttk.Button(body, text="保存选项", style="Primary.TButton", command=self.commit)
-        self.save.pack(side="right", pady=(6, 0))
-        ttk.Button(body, text="取消", command=self.destroy).pack(side="right", padx=7, pady=(6, 0))
-        self.grab_set()
 
-    def commit(self):
-        self.save.configure(state="disabled")
+    def values(self):
         data = {key: value.get() for key, value in self.flags.items()}
         data["bypass"] = [s.strip() for s in self.text.get("1.0", "end").splitlines() if s.strip()]
-        self.submit("system_options", data, "正在保存系统选项…")
-
-    def failed(self, message):
-        self.status.configure(text=message)
-        self.save.configure(state="normal")
+        return data

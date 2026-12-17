@@ -23,6 +23,15 @@ class RouteAlert(NamedTuple):
     check_only: bool = False
 
 
+class ConnectionInfo(NamedTuple):
+    choice: tuple | None = None
+    connected: bool = False
+    last_connected: float | None = None
+    sampling_failed: bool = False
+    alert: RouteAlert | None = None
+    recovery: str = ""
+
+
 def _store_alias(client, path):
     if client not in _PACKAGES:
         return None
@@ -231,6 +240,15 @@ class ConnectionWatch:
         self.other_proxies = {}
         self.public_tcp = set()
         self.connected = set()
+        self._listeners = {}
+        self._last_connected = {}
+        self._sampling_failed = False
+
+    def snapshot(self, *, tun_active, recovery):
+        alerts = self.alerts(tun_active=tun_active)
+        return {client: ConnectionInfo(choice, client in self.connected, self._last_connected.get(client),
+                                       self._sampling_failed, alerts.get(client), recovery.get(client, ""))
+                for client, (port, pid, choice) in self._listeners.items()}
 
     def alerts(self, *, tun_active):
         # A public socket peer alone cannot identify the outbound node of a TUN flow.
@@ -250,9 +268,17 @@ class ConnectionWatch:
             self._roots[client] = popen
             self._next_poll = 0.0
 
-    def poll(self, journal, ports, *, active_paths=None, core_pids=None):
+    def poll(self, journal, ports, *, active_paths=None, core_pids=None, choices=None):
         now = time.monotonic()
         active = ports if active_paths is None else active_paths.keys() & ports.keys()
+        listeners = {c: (ports[c], (core_pids or {}).get(c), (choices or {}).get(c)) for c in active}
+        if listeners != self._listeners:
+            # Switching a node can reuse the same port and process. Never carry
+            # an earlier observation into a new dedicated listener or choice.
+            self._last_connected = {c: stamp for c, stamp in self._last_connected.items()
+                                    if c in listeners and listeners[c] == self._listeners.get(c)}
+            self._listeners = listeners
+            self._next_poll = 0
         self.connected.intersection_update(active)
         self.public_tcp.intersection_update(active)
         self.other_proxies = {c: value for c, value in self.other_proxies.items() if c in active}
@@ -264,6 +290,7 @@ class ConnectionWatch:
                 self._api = _WindowsTables()
             self._sample(journal, ports, active_paths, core_pids)
         except Exception as exc:
+            self._sampling_failed = True
             self.other_proxies.clear()
             self.public_tcp.clear()
             self.connected.clear()
@@ -273,6 +300,8 @@ class ConnectionWatch:
             if self._error != error and journal.event(None, "进程 TCP 采样失败", detail=error):
                 self._error = error
         else:
+            self._sampling_failed = False
+            self._last_connected.update(dict.fromkeys(self.connected, time.time()))
             if self._error and journal.event(None, "进程 TCP 采样恢复"):
                 self._error = ""
 

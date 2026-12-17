@@ -6,7 +6,7 @@ Windows x64 应用代理管理工具。每个应用可使用独立端口和节�
 
 主程序使用 Python 和 Tkinter。打包脚本调用 Windows 的 .NET Framework 4.x 编译器构建防直连组件和可选的 TUN 服务，再用 PyInstaller 生成 EXE。
 
-1. 使用带 Tkinter 的 64 位 Python 3.12。v1.3.1 构建时使用 Python 3.12.16、PyInstaller 6.22.3。
+1. 使用带 Tkinter 的 64 位 Python 3.12。v1.3.2 构建时使用 Python 3.12.16、PyInstaller 6.22.3。
 2. 从配套的无配置发布包中取出整个 core 目录，放到仓库根目录下的「Antigravity便携版」中。也可以将环境变量 ANTIWALL_CORE_DIR 指向包含 mihomo.exe、geosite.dat 和 Country.mmdb 的目录。
 3. 在仓库根目录运行下面的 PowerShell 命令。
 
@@ -32,5 +32,5 @@ python -m venv .venv
 
 - [版本记录](Anti.Wall-版本记录.txt) 列出各版本功能和升级步骤。早期具名版本的原使用说明保存在 docs 目录。
 - [历史版本核对表](docs/历史版本.md) 记录早期发布文件的名称、日期及校验值。
-- [发布目录](release/) 和 [历史版本](release/历史版本/) 收录 Anti.Wall 的 EXE、无配置 ZIP 和版本记录。单独的 `core/` 目录、用户配置、订阅缓存和日志留在本机。
+- [发布目录](release/) 和 [历史版本](release/历史版本/) 只跟踪无配置 ZIP 和版本记录。独立 EXE、单独的 `core/` 目录、用户配置、订阅缓存和日志留在本机。
 - 日常更新只增加版本号末位。发布时同步更新 `antigravity_brand.py` 和 `Anti.Wall-版本记录.txt`，再重新打包。

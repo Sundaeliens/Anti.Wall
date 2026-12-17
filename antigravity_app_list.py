@@ -4,6 +4,7 @@ import base64
 from collections import Counter
 import ctypes
 from ctypes import wintypes as wt
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,10 @@ import struct
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import filedialog, font, ttk
+from tkinter import filedialog, font, messagebox, ttk
 
 from antigravity_brand import ICON_PATH
-from antigravity_connection_watch import RouteAlert
+from antigravity_connection_watch import ConnectionInfo
 
 
 INK = "#12345a"
@@ -26,8 +27,8 @@ SELECTED = "#e8f3ff"
 LINE = "#d4e3f1"
 WHITE = "#ffffff"
 _PRESETS = {"claude", "codex", "antigravity"}
-_HEADINGS = ("应用", "专用端口", "所选节点", "实际连接", "代理开关", "操作")
-_WIDTHS = (21, 10, 23, 17, 11, 18)
+_HEADINGS = ("应用", "已应用节点", "连接状态", "代理开关", "操作")
+_WIDTHS = (21, 27, 22, 11, 19)
 _MODES = {"env": "标准代理环境变量", "chromium": "Chromium / Electron 启动参数"}
 
 
@@ -133,6 +134,24 @@ def _icon_pixels(path, size):
         destroy(handle)
 
 
+def _connection_status(enabled, pending, info):
+    if pending:
+        return "◌ 正在开启", MUTED
+    if not enabled:
+        return "● 未开启", "#718195"
+    if info.alert:
+        return f"● {info.alert.text}", "#9b5312" if info.alert.check_only else "#b42318"
+    if info.recovery:
+        return f"◌ 接回中 · {info.recovery}", "#9b5312"
+    if info.sampling_failed:
+        return "○ 采样失败", "#9b5312"
+    if info.connected:
+        return "● 已连接", "#11744d"
+    if info.last_connected is not None:
+        return "● 空闲", BLUE
+    return "○ 等待连接", MUTED
+
+
 class _AppRow(tk.Frame):
     def __init__(self, owner, app_id):
         super().__init__(owner.body, height=owner.row_height, background=WHITE, takefocus=1,
@@ -150,18 +169,17 @@ class _AppRow(tk.Frame):
         self.name = tk.Label(self.name_cell, anchor="w", width=1, fg=INK,
                              font=("Microsoft YaHei UI", 10, "bold"))
         self.name.pack(side="left", fill="both", expand=True)
-        self.port = tk.Label(self, width=1, anchor="w", fg=MUTED)
         self.node = tk.Label(self, width=1, anchor="w", fg=INK)
-        self.status = tk.Label(self, width=1, anchor="w")
-        for i, label in enumerate((self.port, self.node, self.status), 1):
+        self.status = tk.Label(self, width=1, anchor="w", takefocus=1, highlightcolor=BLUE)
+        for i, label in enumerate((self.node, self.status), 1):
             label.grid(row=0, column=i, sticky="nsew", padx=3)
         self.toggle = tk.Canvas(self, width=42, height=22, bd=0, highlightthickness=1,
                                 highlightcolor=BLUE, takefocus=1)
-        self.toggle.grid(row=0, column=4)
+        self.toggle.grid(row=0, column=3)
         self.track = self.toggle.create_line(11, 11, 30, 11, width=18, capstyle="round")
         self.thumb = self.toggle.create_oval(4, 4, 18, 18, fill=WHITE, outline=WHITE)
         self.actions = tk.Frame(self)
-        self.actions.grid(row=0, column=5, sticky="w", padx=(3, 1))
+        self.actions.grid(row=0, column=4, sticky="w", padx=(3, 1))
         self.launch = ttk.Button(self.actions, text="启动", width=4, style="AppRow.TButton",
                                  command=lambda: owner.on_launch(app_id))
         self.launch.pack(side="left")
@@ -171,7 +189,7 @@ class _AppRow(tk.Frame):
                                 command=lambda: owner.on_rules(app_id))
         if owner.on_rules:
             self.rules.pack(side="left", padx=(4, 0))
-        self.cells = (self, self.name_cell, self.icon, self.name, self.port, self.node, self.status)
+        self.cells = (self, self.name_cell, self.icon, self.name, self.node, self.status)
         for widget in self.cells:
             widget.bind("<Button-1>", self.select)
             widget.configure(cursor="hand2")
@@ -180,6 +198,7 @@ class _AppRow(tk.Frame):
             widget.bind("<FocusIn>", lambda event: owner.reveal(self), add="+")
         for key in ("<Button-1>", "<Return>", "<space>"):
             self.toggle.bind(key, self.toggle_proxy)
+            self.status.bind(key, self.show_connection)
         self.bind("<Return>", self.select)
         self.bind("<space>", self.select)
         self.bind("<Up>", lambda event: owner.move(self.app_id, -1))
@@ -195,6 +214,27 @@ class _AppRow(tk.Frame):
     def toggle_proxy(self, event):
         if self.available:
             self.owner.on_toggle(self.app_id)
+        return "break"
+
+    def show_connection(self, event=None):
+        info = self.observation
+        address = f"127.0.0.1:{self.port}" if self.port else "未配置"
+        node = " / ".join(self.choice) if self.choice else "未选节点"
+        lines = [f"连接状态    {self.status_text}", f"专用端口    {address}", f"已保存节点    {node}"]
+        if self.enabled:
+            if info.recovery and info.alert:
+                lines.append(f"自动接回    {info.recovery}")
+            if info.sampling_failed:
+                lines.append("进程采样失败，暂时无法确认连接状态。")
+            if info.last_connected is not None:
+                stamp = datetime.fromtimestamp(info.last_connected).strftime("%m-%d %H:%M:%S")
+                lines.append(f"最近观察到专用连接    {stamp}")
+            else:
+                lines.append("本次尚未观察到专用连接。")
+            if info.alert:
+                lines.append("发现专用端口以外的连接，请查看连接日志核对代理链。")
+            lines.append("\n这里仅检查应用与本机专用端口的连接。\n出口 IP 和目标服务可用性需另行确认。")
+        messagebox.showinfo(f"{self.name['text']} · 连接详情", "\n".join(lines), parent=self.winfo_toplevel())
         return "break"
 
     def popup(self):
@@ -220,7 +260,10 @@ class _AppRow(tk.Frame):
         port = state.get("port") or app.get("port")
         self.preset = self.app_id in _PRESETS or app.get("kind") == "preset"
         self.available = available
-        signature = (enabled, node, name, path, port, selected, available, pending, observed)
+        self.enabled, self.port, self.choice = enabled, port, choice
+        self.observation = observed if enabled and observed and observed.choice == choice else ConnectionInfo()
+        self.status_text, color = _connection_status(enabled, pending, self.observation)
+        signature = (enabled, node, name, path, selected, available, self.status_text, color)
         if self.signature == signature:
             return
         self.signature = signature
@@ -236,21 +279,8 @@ class _AppRow(tk.Frame):
         self.icon.configure(image=self.image or "", text=name[:1].upper(),
                             width=self.owner.icon_size if self.image else 2)
         self.name.configure(text=name)
-        self.port.configure(text=str(port) if port else "—")
         self.node.configure(text=node)
-        if pending:
-            status, color = "◌ 正在开启", MUTED
-        elif not enabled:
-            status, color = "● 未开启", "#718195"
-        elif isinstance(observed, RouteAlert):
-            status, color = f"● {observed.text}", "#9b5312" if observed.check_only else "#b42318"
-        elif observed == "connected":
-            status, color = "● 已连接", "#11744d"
-        elif observed:
-            status, color = f"● {observed}", "#9b5312"
-        else:
-            status, color = "○ 等待连接", "#95600d"
-        self.status.configure(text=status, fg=color)
+        self.status.configure(text=f"{self.status_text}  ›", fg=color)
         self.toggle.configure(bg=bg, highlightbackground=bg, cursor="hand2" if available else "arrow")
         self.toggle.itemconfigure(self.track, fill=(BLUE if enabled else "#93a5b9") if available else "#b1c3d5")
         x = 30 if enabled else 11
@@ -279,7 +309,7 @@ class AppList(ttk.Frame):
         _columns(header)
         header.grid(row=0, column=0, sticky="ew")
         for i, caption in enumerate(_HEADINGS):
-            align = "center" if i == 4 else "w"
+            align = "center" if i == 3 else "w"
             tk.Label(header, text=caption, anchor=align, width=1, bg="#eff6ff", fg=INK,
                      font=("Microsoft YaHei UI", 9, "bold")).grid(
                          row=0, column=i, sticky="ew", pady=4, padx=7 if i == 0 else 3)

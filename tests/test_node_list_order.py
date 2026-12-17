@@ -2,7 +2,7 @@ from queue import Queue
 import tkinter as tk
 from tkinter import ttk
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from antigravity_node_picker import Picker
 
@@ -17,17 +17,19 @@ class NodeListOrderTests(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.picker = p = Picker.__new__(Picker)
         p.root = self.root
-        p.tree = ttk.Treeview(self.root, columns=("node", "group", "delay"), show="headings")
+        p.tree = ttk.Treeview(self.root, columns=("node", "state", "group", "delay"), show="headings")
         p.tree.pack(fill="both", expand=True)
         p._build_node_filters(ttk.Frame(self.root))
-        p.all_button = ttk.Button(self.root)
+        p._build_test_menu(ttk.Frame(self.root))
         p.group_combo.configure(values=("all", "A", "B"))
         p.group_combo.current(0)
         p.client = "codex"
         p.catalog = {"A": [f"node-{n}" for n in range(20)], "B": ["node-0"]}
-        p.states = {"codex": {"choice": ("A", "node-14")}}
+        p.apps = {"codex": {"name": "Codex"}}
+        p.states = {"codex": {"enabled": False, "choice": ("A", "node-14")}}
+        p.status = tk.StringVar(self.root)
         p.candidates, p.results, p.waiting = {}, {}, set()
-        p.controls = Mock()
+        p.controls = Mock(side_effect=p._mark_nodes)
         p.progress = tk.StringVar(self.root)
         p.commands, p.events = Queue(), Queue()
         p.stopped = p.busy = p.closing = False
@@ -76,8 +78,9 @@ class NodeListOrderTests(unittest.TestCase):
     def test_filtered_batch_keeps_its_targets_while_search_changes(self):
         p = self.picker
         p.node_query.set("node-0")
-        self.assertEqual(p.all_button["text"], "筛选测速")
-        p.request_test(all_nodes=True)
+        p._test_menu_items()
+        self.assertIn("筛选测速", p.test_menu.entrycget(1, "label"))
+        p.test_menu.invoke(1)
         self.assertEqual(p.commands.get_nowait(), ("probe", [("A", "node-0"), ("B", "node-0")]))
         p.node_query.set("node-14")
         p.events.put(("latency", ("B", "node-0"), 17))
@@ -85,14 +88,15 @@ class NodeListOrderTests(unittest.TestCase):
         p.poll()
         self.assertFalse(p.waiting)
         p.search_entry.delete(0, "end")
-        self.assertEqual(p.all_button["text"], "全部测速")
+        p._test_menu_items()
+        self.assertIn("全部测速", p.test_menu.entrycget(1, "label"))
         self.assertEqual(p.tree.set(p.rows["A", "node-0"], "delay"), "41 ms")
         self.assertEqual(p.tree.set(p.rows["B", "node-0"], "delay"), "17 ms")
         self.assertEqual(p.tree.set(p.rows["A", "node-14"], "delay"), "未测")
 
     def test_changing_target_resets_filters_and_reveals_its_node(self):
         p = self.picker
-        p.system = {"choice": ("B", "node-0")}
+        p.system = {"enabled": False, "choice": ("B", "node-0")}
         p.group_combo.current(1)
         p.node_query.set("node-17")
         p.select_client("system")
@@ -100,6 +104,115 @@ class NodeListOrderTests(unittest.TestCase):
         self.assertEqual(p.group_combo.current(), 0)
         self.assertEqual(p.selected_row(), ("B", "node-0"))
         self.assertEqual(len(p.rows), 21)
+
+    def test_available_only_composes_with_search_and_restores_hidden_candidate(self):
+        p = self.picker
+        original = list(p.rows)
+        candidate = ("A", "node-13")
+        p.tree.selection_set(p.rows[candidate])
+        p.pick_result()
+        p.results = {("A", "node-0"): 0, ("B", "node-0"): 40, ("A", "node-1"): "失败",
+                     ("A", "node-12"): 23, candidate: "超时", ("A", "node-14"): 2}
+        self.assertFalse(p.available_only.get())
+        p.available_check.invoke()
+        self.assertEqual(list(p.rows), [original[i] for i in (0, 12, 14, 20)])
+        self.assertIsNone(p.selected_row())
+        self.assertEqual(p.node_matches.get(), "匹配 4 个节点")
+        p.node_query.set("node-0")
+        p.group_combo.current(2)
+        p.group_combo.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(list(p.rows), [("B", "node-0")])
+        p.available_check.invoke()
+        self.assertEqual(list(p.rows), [("B", "node-0")])
+        p.group_combo.current(0)
+        p.node_query.set("")
+        self.assertEqual(list(p.rows), original)
+        self.assertEqual(p.selected_row(), candidate)
+        self.assertTrue(p.commands.empty())
+
+    def test_probe_menu_can_recover_an_empty_filter_and_update_in_order(self):
+        p = self.picker
+        p.node_query.set("node-0")
+        a, b = list(p.rows)
+        p.results[a] = "超时"
+        p.available_check.invoke()
+        self.assertFalse(p.rows)
+        self.assertIn("补测", p.node_matches.get())
+        p._test_menu_items()
+        self.assertIn("补测", p.test_menu.entrycget(1, "label"))
+        p.test_menu.invoke(1)
+        self.assertEqual(p.commands.get_nowait(), ("probe", [a, b]))
+        p.events.put(("latency", b, 12))
+        p.poll()
+        self.assertEqual(list(p.rows), [b])
+        p.events.put(("latency", a, 98))
+        p.poll()
+        self.assertEqual(list(p.rows), [a, b])
+        p.tree.selection_set(p.rows[a])
+        p.pick_result()
+        p._test_menu_items()
+        p.test_menu.invoke(0)
+        self.assertEqual(p.commands.get_nowait(), ("probe", [a]))
+        self.assertEqual(list(p.rows), [a, b])
+        p.events.put(("latency", a, "失败"))
+        p.poll()
+        self.assertEqual(list(p.rows), [b])
+        self.assertIsNone(p.selected_row())
+        self.assertEqual(p.node_matches.get(), "匹配 1 个节点")
+        p.available_check.invoke()
+        self.assertEqual(p.selected_row(), a)
+
+    def test_temporary_selection_never_changes_app_node_on_power_cycle(self):
+        p = self.picker
+        saved, candidate = ("A", "node-14"), ("A", "node-11")
+        p.tree.selection_set(p.rows[candidate])
+        p.pick_result()
+        self.assertEqual(p.tree.set(p.rows[candidate], "state"), "待应用")
+        self.assertEqual(p.tree.set(p.rows[saved], "state"), "已应用")
+        p.toggle_client("codex")
+        self.assertEqual(p.commands.get_nowait(), ("enable", ("codex", saved)))
+        p.busy = False
+        p.states["codex"]["enabled"] = True
+        p.controls()
+        self.assertEqual(p.tree.set(p.rows[saved], "state"), "使用中")
+        p.toggle_client("codex")
+        self.assertEqual(p.commands.get_nowait(), ("disable", "codex"))
+        p.busy = False
+        p.states["codex"]["enabled"] = False
+        p.toggle_client("codex")
+        self.assertEqual(p.commands.get_nowait(), ("enable", ("codex", saved)))
+        p.busy = False
+        p.states["codex"]["choice"] = None
+        p.toggle_client("codex")
+        self.assertTrue(p.commands.empty())
+        self.assertIn("应用节点", p.status.get())
+        p.apply_node()
+        self.assertEqual(p.commands.get_nowait(), ("apply", ("codex", candidate)))
+
+    @patch("antigravity_node_picker.tun_service.enabled", return_value=True)
+    @patch("antigravity_node_picker.messagebox.askyesno", return_value=True)
+    def test_temporary_selection_never_changes_system_or_tun_node(self, confirm, service):
+        p = self.picker
+        saved, candidate = ("B", "node-0"), ("A", "node-2")
+        p.system = {"enabled": False, "choice": saved, "mode": "rule"}
+        p.select_client("system")
+        p.tree.selection_set(p.rows[candidate])
+        p.pick_result()
+        p.toggle_system()
+        self.assertEqual(p.commands.get_nowait(), ("system_enable", (saved, False)))
+        p.busy = False
+        p.toggle_tun()
+        self.assertEqual(p.commands.get_nowait(), ("tun_enable", saved))
+        self.assertIn("B / node-0", confirm.call_args.args[1])
+        p.busy = False
+        p.system["choice"] = None
+        p.toggle_tun()
+        p.toggle_system()
+        self.assertTrue(p.commands.empty())
+        self.assertEqual(confirm.call_count, 1)
+        p.system["mode"] = "direct"
+        p.toggle_system()
+        self.assertEqual(p.commands.get_nowait(), ("system_enable", (None, False)))
 
     def test_single_and_batch_results_keep_order_selection_and_view(self):
         p = self.picker

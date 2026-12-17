@@ -1,4 +1,4 @@
-"""Edit a draft of the ordered system-proxy rules and submit it atomically."""
+"""Edit the ordered domain rules shared by the system proxy and TUN."""
 
 from pathlib import Path
 import re
@@ -123,12 +123,13 @@ class RulesDialog(tk.Toplevel):
         self.pending = False
         self.names = {"system": "系统节点", "direct": "直连", "reject": "阻止"}
         self.names.update({key: app["name"] for key, app in apps.items()})
-        self.targets = [client] if client else list(self.names)
+        self.targets = list(self.names)
+        self.scopes = [None, *apps]
         self.search = tk.StringVar(self)
         self.domain = tk.StringVar(self)
         self.kind = tk.StringVar(self)
         self.flags = {key: tk.BooleanVar(self) for key in ("enabled", "global", "follow_off", "fail_closed")}
-        title = f"{self.names[client]} · 域名规则" if client else "全部域名规则"
+        title = "域名规则"
         self.title(title)
         main = ttk.Frame(self, padding=(18, 14))
         main.pack(fill="both", expand=True)
@@ -138,11 +139,9 @@ class RulesDialog(tk.Toplevel):
         ttk.Button(head, text="从日志选择", command=lambda: self._import(True)).pack(side="right")
         ttk.Button(head, text="批量导入", command=lambda: self._import(False)).pack(side="right", padx=8)
         self.bulk = []
-        if client:
-            for label, enabled in (("全部停用", False), ("全部启用", True)):
-                button = ttk.Button(head, text=label, width=7, command=lambda on=enabled: self._enable_all(on))
-                button.pack(side="right", padx=(8, 0))
-                self.bulk.append(button)
+        for label, enabled in (("停用该应用全部规则", False), ("启用该应用全部规则", True)):
+            button = ttk.Button(head, text=label, command=lambda on=enabled: self._enable_all(on))
+            self.bulk.append(button)
         ttk.Separator(main).pack(fill="x", pady=12)
         middle = ttk.Frame(main)
         middle.pack(fill="both", expand=True)
@@ -150,8 +149,13 @@ class RulesDialog(tk.Toplevel):
         left.pack(side="left", fill="both", expand=True)
         bar = ttk.Frame(left)
         bar.pack(fill="x")
+        self.scope = ttk.Combobox(bar, state="readonly", width=16,
+                                  values=["全部规则", *(self.names[k] for k in apps)])
+        self.scope.current(self.scopes.index(client))
+        self.scope.pack(side="left", padx=(0, 10))
+        self.scope.bind("<<ComboboxSelected>>", self._change_scope)
         ttk.Label(bar, text="搜索", style="Muted.TLabel").pack(side="left", padx=(0, 6))
-        ttk.Entry(bar, textvariable=self.search, width=20).pack(side="left", fill="x", expand=True)
+        ttk.Entry(bar, textvariable=self.search, width=10).pack(side="left", fill="x", expand=True)
         ttk.Button(bar, text="＋ 新增规则", command=self._new).pack(side="right", padx=(8, 0))
         self.tree = _table(left, [("优先", 52, "center"), ("域名", 204, "w"), ("匹配", 54, "center"),
                                   ("去向", 123, "w"), ("状态", 66, "center")], 8)
@@ -180,7 +184,7 @@ class RulesDialog(tk.Toplevel):
         for label, key in (("精确域名", "exact"), ("后缀（含子域名）", "suffix")):
             ttk.Radiobutton(kinds, text=label, variable=self.kind, value=key).pack(side="left", padx=(0, 8))
         ttk.Label(form, text="流量去向", style="Muted.TLabel").pack(anchor="w", pady=(9, 4))
-        self.target = ttk.Combobox(form, state="disabled" if client else "readonly",
+        self.target = ttk.Combobox(form,
                                    values=[f"跟随 {self.names[k]}" if k in apps else self.names[k]
                                            for k in self.targets])
         self.target.pack(fill="x")
@@ -209,7 +213,7 @@ class RulesDialog(tk.Toplevel):
         self.search.trace_add("write", lambda *_: self._render())
         self.domain.trace_add("write", self._login_hint)
         self.kind.trace_add("write", self._login_hint)
-        self._new()
+        self._show_scope()
         _show(self, owner)
         self.entry.focus_set()
 
@@ -218,8 +222,28 @@ class RulesDialog(tk.Toplevel):
             self.destroy()
 
     def _note(self, text="", warn=False):
-        self.notice.configure(text=text or "只匹配系统代理流量，首条命中生效。更改需保存。",
+        self.notice.configure(text=text or "系统代理与 TUN 共用域名规则，TUN 优先匹配应用进程。保存后生效。",
                               foreground="#aa5200" if warn else "#346391")
+
+    def _change_scope(self, event):
+        client = self.scopes[self.scope.current()]
+        if client == self.client:
+            return
+        # Validate the current form against its original target before switching.
+        if self.pending or not self._commit_draft():
+            self.scope.current(self.scopes.index(self.client))
+            return
+        self.client = client
+        self._show_scope()
+
+    def _show_scope(self):
+        self.target.configure(state="disabled" if self.client else "readonly")
+        for button in self.bulk:
+            if self.client:
+                button.pack(side="right", padx=(8, 0))
+            else:
+                button.pack_forget()
+        self._new()
 
     def _login_hint(self, *_):
         domain = self.domain.get().strip().lower().rstrip(".")
@@ -247,7 +271,7 @@ class RulesDialog(tk.Toplevel):
                                      name, "启用" if r["enabled"] else "停用"))
         self.count.configure(text=f"显示 {len(self.visible)} / 共 {total} 条")
         for button in self.bulk:
-            button.configure(state="normal" if total else "disabled")
+            button.configure(state="normal" if self.client and total else "disabled")
         if self.edit in self.visible:
             self.tree.selection_set(str(self.edit))
             self.tree.focus(str(self.edit))
@@ -282,7 +306,7 @@ class RulesDialog(tk.Toplevel):
         self.apply.configure(text="更新此条" if rule else "加入列表")
         self.domain.set(rule.get("domain", ""))
         self.kind.set(rule.get("kind", "exact"))
-        self.target.current(self.targets.index(rule.get("target", self.targets[0])))
+        self.target.current(self.targets.index(rule.get("target", self.client or "system")))
         for key, flag in self.flags.items():
             flag.set(rule.get(key, key != "global"))
         self._target_changed()

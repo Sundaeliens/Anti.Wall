@@ -40,14 +40,12 @@ geosite.dat
 antigravity_guard_digest.py
 antigravity_service_digest.py
 
-# 发布目录仅收录主程序、无配置包和版本记录，其他文件及子目录默认忽略
+# 发布目录仅收录无配置包和版本记录，独立 EXE 保留在本机
 /release/*
-!/release/Anti.Wall*.exe
 !/release/Anti.Wall*-无配置.zip
 !/release/Anti.Wall*-版本记录.txt
 !/release/历史版本/
 /release/历史版本/*
-!/release/历史版本/Anti.Wall*.exe
 !/release/历史版本/Anti.Wall*-无配置.zip
 !/release/历史版本/Anti.Wall*-版本记录.txt
 

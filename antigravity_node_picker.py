@@ -131,7 +131,7 @@ def serve(commands, events):
     watch = ConnectionWatch()
     watch_paths = {}
     app_names = dict(CLIENT_NAMES)
-    reported_routes = ({}, set(), {})
+    reported_routes = {}
     protection = ClientProtection(store.data_dir, journal)
     reconnect = AutoReconnect()
     reported_log_error = ""
@@ -286,7 +286,8 @@ def serve(commands, events):
             core_pids = {client: core.process.pid for client, core in routes.cores.items() if core.process}
             if system.core and system.core.process:
                 core_pids["system"] = system.core.process.pid
-            watch.poll(journal, routes.ports, active_paths=watch_paths, core_pids=core_pids)
+            watch.poll(journal, routes.ports, active_paths=watch_paths, core_pids=core_pids,
+                       choices={c: routes.choice(c) for c in routes.cores})
             protection.poll(routes.cores, notify)
             if commands.empty():
                 poll_updates()
@@ -294,10 +295,10 @@ def serve(commands, events):
                     work = new_batch()
                     job = ("auto_done", work, downloads.submit(work.automatic))
                     journal.event(None, "开始自动更新订阅")
-            observed = (watch.alerts(tun_active=bool(system.tun)), frozenset(watch.connected), reconnect.progress())
+            observed = watch.snapshot(tun_active=bool(system.tun), recovery=reconnect.progress())
             if observed != reported_routes:
                 reported_routes = observed
-                events.put(("observed_routes", *observed))
+                events.put(("observed_routes", observed))
             if journal.last_error != reported_log_error:
                 reported_log_error = journal.last_error
                 events.put(("log_health", reported_log_error))
@@ -329,12 +330,12 @@ def serve(commands, events):
                 elif command == "system_enable":
                     choice, takeover = data
                     system.enable(choice=choice, takeover=takeover)
-                    push_system("系统代理已开启，使用 Windows 系统代理的应用将按当前模式联网。", True)
+                    push_system("系统代理已开启。", True)
                 elif command == "system_disable":
                     push_system(system.disable() or "系统代理已关闭。", True)
                 elif command == "tun_enable":
                     system.enable_tun(choice=data)
-                    push_system("TUN 网卡和路由已就绪。已开启的应用优先使用专用节点。", True)
+                    push_system("TUN 已开启，应用专用节点优先。", True)
                 elif command == "tun_disable":
                     push_system(system.disable_tun(), True)
                 elif command in ("system_apply", "system_mode", "save_rules", "system_options"):
@@ -351,7 +352,7 @@ def serve(commands, events):
                     notice = "安装路径已保存，下次启动应用时生效。"
                     if command == "add_app":
                         selected = routes.add_app(*data)
-                        notice = "应用已添加。选择节点后即可开启专用代理。"
+                        notice = "应用已添加。请先应用节点，再开启代理。"
                     elif command == "edit_app":
                         selected = data[0]
                         routes.edit_app(*data)
@@ -431,7 +432,7 @@ def serve(commands, events):
                                       f"内核及节点={(ready-guard_done)*1000:.0f} ms")
                         notice = "节点已保存。"
                         if client in routes.cores:
-                            notice = f"代理已开启，新连接使用所选节点（127.0.0.1:{routes.ports[client]}）。"
+                            notice = "代理已开启。" if command == "enable" else "节点已应用，新连接生效。"
                         action = "代理开启" if command == "enable" else "应用节点"
                     elif command == "disable":
                         client = data
@@ -441,7 +442,7 @@ def serve(commands, events):
                         finally:
                             routes.disable(client)
                         action = "代理关闭"
-                        notice = "代理端口已关闭。经此端口启动的客户端可在重新开启后继续联网。"
+                        notice = "专用端口已关闭。"
                     elif command == "launch":
                         client = data
                         if client in CLIENT_NAMES:
@@ -449,7 +450,7 @@ def serve(commands, events):
                             protection.ensure(client, core.process if core else None)
                         process = launch(client)
                         action = f"启动客户端 PID={process.pid}"
-                        notice = "已通过专用代理发起启动。"
+                        notice = "已请求通过专用代理启动。"
                     else:
                         raise ValueError(f"未知操作 {command}")
                     journal.event(client, action, port=routes.ports[client], choice=routes.choice(client), detail=detail)
@@ -576,6 +577,10 @@ def configure_theme(root):
     style.map("TButton", background=[("pressed", selected), ("active", pale)],
               foreground=[("disabled", "#6994ba")], bordercolor=[("focus", blue)],
               lightcolor=[("pressed", selected)], darkcolor=[("pressed", edge)])
+    style.configure("TMenubutton", background=white, foreground=ink, arrowcolor=blue, bordercolor=edge,
+                    lightcolor=white, darkcolor=white, padding=(10, 6), borderwidth=1)
+    style.map("TMenubutton", background=[("pressed", selected), ("active", pale)],
+              foreground=[("disabled", "#6994ba")], bordercolor=[("focus", blue)])
     style.configure("Primary.TButton", background=blue, foreground=white, bordercolor=blue,
                     lightcolor=blue, darkcolor=blue, focuscolor=white)
     style.map("Primary.TButton", background=[("disabled", "#e5f1fc"), ("active", "#174c9f")],
@@ -605,18 +610,24 @@ def configure_theme(root):
     style.map("Treeview.Heading", background=[("active", selected)])
     style.configure("TSeparator", background=edge)
     style.configure("Panel.TFrame", bordercolor=edge, borderwidth=1, relief="solid")
+    style.configure("Settings.TNotebook.Tab", padding=(14, 6))
+    style.map("Settings.TNotebook.Tab", background=[("selected", blue), ("active", selected)],
+              foreground=[("disabled", muted), ("selected", white)])
 
 
-class PathSettingsDialog(tk.Toplevel):
-    def __init__(self, owner, on_saved, focus_client=None, *, tun_active=False, on_change=None):
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, owner, submit, state, focus_client=None, *, on_change):
         super().__init__(owner)
         self.iconbitmap(str(ICON_PATH))
         self.title("设置")
         self.transient(owner)
-        form = ttk.Frame(self, padding=(18, 14))
-        form.pack(fill="both", expand=True)
+        self.tabs = ttk.Notebook(self, style="Settings.TNotebook")
+        self.tabs.pack(fill="both", expand=True, padx=14, pady=(12, 0))
+        form = ttk.Frame(self.tabs, padding=(14, 10))
+        self.tabs.add(form, text="应用路径与 TUN 服务")
         form.columnconfigure(1, weight=1)
-        self.on_saved = on_saved
+        self.submit = submit
+        self.pending = None
         self.notice = tk.StringVar(self)
         ttk.Label(form, text="预设应用安装路径", style="Section.TLabel").grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
@@ -648,14 +659,20 @@ class PathSettingsDialog(tk.Toplevel):
                 row=index, column=2, padx=(5, 0))
         ttk.Label(form, text="留空时自动查找已安装的客户端。", style="Muted.TLabel").grid(
             row=4, column=0, columnspan=3, sticky="w", pady=(6, 2))
-        ttk.Label(form, textvariable=self.notice, style="Muted.TLabel", wraplength=490).grid(
-            row=5, column=0, columnspan=3, sticky="w")
-        actions = ttk.Frame(form)
-        self.service_panel = ServicePanel(form, tun_active=tun_active, on_change=on_change or (lambda: None))
-        self.service_panel.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(6, 8))
-        actions.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        self.saved_paths = self.path_values()
+        self.service_panel = ServicePanel(form, tun_active=bool(state.get("tun_enabled")), on_change=on_change)
+        self.service_panel.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        self.options = SystemOptions(self.tabs, state)
+        self.saved_options = self.options.values()
+        self.tabs.add(self.options, text="系统代理与内网", state="disabled" if state.get("error") else "normal")
+        ttk.Label(self, textvariable=self.notice, style="Muted.TLabel", wraplength=560).pack(
+            fill="x", padx=16, pady=(5, 0))
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", padx=14, pady=(4, 12))
         ttk.Button(actions, text="配置文件夹", command=self.open_folder).pack(side="left")
-        ttk.Button(actions, text="保存路径", style="Primary.TButton", command=self.save).pack(side="right")
+        self.save_button = ttk.Button(actions, text="保存路径", style="Primary.TButton", command=self.save)
+        self.save_button.pack(side="right")
+        self.tabs.bind("<<NotebookTabChanged>>", self.update_save_button)
         ttk.Button(actions, text="关闭", command=self.dismiss).pack(side="right", padx=6)
         self.protocol("WM_DELETE_WINDOW", self.dismiss)
         self.bind("<Escape>", lambda event: self.dismiss())
@@ -666,8 +683,14 @@ class PathSettingsDialog(tk.Toplevel):
         self.grab_set()
 
     def dismiss(self):
-        if not self.service_panel.busy:
-            self.destroy()
+        if self.service_panel.busy or self.pending:
+            return False
+        if self.path_values() != self.saved_paths or self.options.values() != self.saved_options:
+            if not messagebox.askyesno("关闭设置", "仍有未保存的更改，确定放弃并关闭吗？",
+                                       parent=self, default=messagebox.NO):
+                return False
+        self.destroy()
+        return True
 
     def browse(self, client):
         current = self.paths[client].get().strip()
@@ -684,18 +707,48 @@ class PathSettingsDialog(tk.Toplevel):
         except OSError as exc:
             self.notice.set(str(exc))
 
+    def path_values(self):
+        return {client: field.get().strip() for client, field in self.paths.items()}
+
+    def update_save_button(self, event=None):
+        options = self.tabs.select() == str(self.options)
+        self.save_button.configure(text="保存选项" if options else "保存路径",
+                                   state="disabled" if self.pending else "normal")
+
     def save(self):
-        if self.service_panel.busy:
+        if self.pending:
             return
-        values = {client: field.get().strip() for client, field in self.paths.items()}
+        if self.tabs.select() == str(self.options):
+            self.pending = "system_options"
+            self.submitted_options = self.options.values()
+            self.notice.set("正在保存系统选项…")
+            self.update_save_button()
+            self.submit(self.pending, self.submitted_options, self.notice.get())
+            return
+        values = self.path_values()
         try:
             save_app_paths({client: "" if path == self.automatic[client] else path
                             for client, path in values.items()})
         except (OSError, ValueError) as exc:
             self.notice.set(str(exc))
             return
-        self.on_saved()
-        self.destroy()
+        self.saved_paths = values
+        self.pending = "refresh_paths"
+        self.notice.set("正在更新应用路径…")
+        self.update_save_button()
+        self.submit(self.pending, None, self.notice.get())
+
+    def finish_save(self, error=""):
+        if not self.pending:
+            return
+        if self.pending == "refresh_paths":
+            self.notice.set(f"路径已保存，更新失败。{error}" if error else "应用路径已保存。")
+        else:
+            if not error:
+                self.saved_options = self.submitted_options
+            self.notice.set(error or "系统代理选项已保存。")
+        self.pending = None
+        self.update_save_button()
 
 
 class ProtectionDialog(tk.Toplevel):
@@ -820,9 +873,7 @@ class Picker:
         self.events = Queue()
         self.busy = True
         self.pending_enable = None
-        self.observed_proxies = {}
-        self.connected = set()
-        self.recovery_status = {}
+        self.observed_routes = {}
         self.route_notice = ""
         self.log_view = None
         self.stopped = False
@@ -855,7 +906,7 @@ class Picker:
         self.rules_button.pack(side="right", padx=(0, 7))
 
         self.system_panel = SystemPanel(frame, lambda: self.select_client("system"), self.toggle_system,
-                                        self.change_mode, self.system_options, toggle_tun=self.toggle_tun)
+                                        self.change_mode, toggle_tun=self.toggle_tun)
         self.system_panel.grid(row=1, column=0, sticky="ew", pady=(8, 0))
 
         apps_panel = ttk.Frame(frame, padding=(12, 9), style="Panel.TFrame")
@@ -882,9 +933,10 @@ class Picker:
         table.grid(row=1, column=0, sticky="nsew")
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(table, columns=("node", "group", "delay"), show="headings",
+        self.tree = ttk.Treeview(table, columns=("node", "state", "group", "delay"), show="headings",
                                  selectmode="browse", height=4)
-        for field, label, width, anchor in (("node", "节点", 158, "w"), ("group", "订阅", 125, "w"),
+        for field, label, width, anchor in (("node", "节点", 158, "w"), ("state", "状态", 92, "center"),
+                                            ("group", "订阅", 125, "w"),
                                             ("delay", "延迟", 100, "e")):
             self.tree.heading(field, text=label, anchor=anchor)
             self.tree.column(field, width=width, minwidth=48, anchor=anchor, stretch=(field == "node"))
@@ -897,11 +949,8 @@ class Picker:
         self.tree.bind("<Return>", lambda event: self.apply_node())
         buttons = ttk.Frame(panel)
         buttons.grid(row=2, column=0, sticky="ew", pady=(9, 0))
-        self.single_button = ttk.Button(buttons, text="测速", command=self.request_test)
-        self.all_button = ttk.Button(buttons, text="全部测速", command=lambda: self.request_test(True))
+        self._build_test_menu(buttons)
         self.apply = ttk.Button(buttons, text="应用节点", style="Primary.TButton", command=self.apply_node)
-        self.single_button.pack(side="left")
-        self.all_button.pack(side="left", padx=6)
         self.apply.pack(side="right")
         ttk.Label(buttons, textvariable=self.node_matches, style="Muted.TLabel").pack(side="left", padx=6)
 
@@ -966,21 +1015,46 @@ class Picker:
         self.node_heading = tk.StringVar(toolbar)
         ttk.Label(toolbar, textvariable=self.node_heading, style="Section.TLabel", width=1,
                   anchor="w").grid(row=0, column=0, sticky="ew")
-        ttk.Label(toolbar, text="筛选节点", style="Muted.TLabel").grid(row=0, column=1, padx=7)
+        self.available_only = tk.BooleanVar(toolbar, value=False)
+        self.available_check = ttk.Checkbutton(toolbar, text="仅展示可用节点", variable=self.available_only,
+                                               command=lambda: self.refresh_nodes(reveal=True))
+        self.available_check.grid(row=0, column=1, padx=(6, 12))
+        ttk.Label(toolbar, text="筛选节点", style="Muted.TLabel").grid(row=0, column=2, padx=7)
         self.node_query = tk.StringVar(toolbar)
         self.node_matches = tk.StringVar(toolbar)
-        self.search_entry = ttk.Entry(toolbar, textvariable=self.node_query, width=24, style="NodeSearch.TEntry")
-        self.search_entry.grid(row=0, column=2, sticky="ew")
+        search_width = 18 if toolbar.winfo_fpixels("1i") > 110 else 24
+        self.search_entry = ttk.Entry(toolbar, textvariable=self.node_query, width=search_width, style="NodeSearch.TEntry")
+        self.search_entry.grid(row=0, column=3, sticky="ew")
         self.clear_search = ttk.Button(toolbar, text="清空", width=5, padding=(5, 2),
                                        command=self._clear_node_search, state="disabled")
-        self.clear_search.grid(row=0, column=3, sticky="ns", padx=6)
+        self.clear_search.grid(row=0, column=4, sticky="ns", padx=6)
         self.group_combo = ttk.Combobox(toolbar, state="readonly", width=10, values=("全部订阅",))
-        self.group_combo.grid(row=0, column=4)
+        self.group_combo.grid(row=0, column=5)
         self.group_combo.current(0)
         self.group_combo.bind("<<ComboboxSelected>>", lambda event: self.refresh_nodes(reveal=True))
         self.node_query.trace_add("write", lambda *_: self.refresh_nodes(reveal=True))
         self.search_entry.bind("<Escape>", self._clear_node_search)
         self.root.bind("<Control-f>", self._focus_node_search)
+        self.node_marks = {}
+        self.hidden_nodes = []
+
+    def _build_test_menu(self, parent):
+        self.test_button = ttk.Menubutton(parent, text="测延迟")
+        self.test_menu = tk.Menu(self.test_button, tearoff=False, postcommand=self._test_menu_items)
+        self.test_button.configure(menu=self.test_menu)
+        self.test_button.pack(side="left")
+
+    def _test_menu_items(self):
+        menu = self.test_menu
+        menu.delete(0, "end")
+        menu.add_command(label="测选中节点", command=self.request_test,
+                         state="normal" if self.selected_row() else "disabled")
+        if self.rows:
+            label = "筛选测速" if self.filtered else "全部测速"
+            menu.add_command(label=f"{label}（{len(self.rows)}）", command=lambda: self.request_test(True))
+        if self.hidden_nodes:
+            menu.add_command(label=f"补测未测及失败节点（{len(self.hidden_nodes)}）",
+                             command=lambda: self._probe_nodes(self.hidden_nodes))
 
     def _focus_node_search(self, event=None):
         self.search_entry.focus_set()
@@ -1001,16 +1075,14 @@ class Picker:
         self.add_button.configure(state="normal" if available else "disabled")
         self.group_combo.configure(state="readonly" if available and self.catalog else "disabled")
         self.apply.configure(state="normal" if available and selected else "disabled")
-        self.single_button.configure(state="normal" if available and selected and not self.waiting else "disabled")
-        self.all_button.configure(state="normal" if available and self.rows and not self.waiting else "disabled")
-        self.node_heading.set("为系统代理与 TUN 选择节点" if self.client == "system" else
+        can_test = available and not self.waiting and (self.rows or self.hidden_nodes)
+        self.test_button.configure(state="normal" if can_test else "disabled")
+        self._mark_nodes()
+        self.node_heading.set("系统代理与 TUN 共用节点" if self.client == "system" else
                               f"为 {self.apps[self.client]['name']} 选择节点")
         self.rules_button.configure(state="normal" if available else "disabled")
         self.system_panel.render(self.system, available, self.client == "system")
-        observed = dict(self.recovery_status)
-        observed.update(dict.fromkeys(self.connected, "connected"))
-        observed.update(self.observed_proxies)
-        self.app_list.render(self.apps, self.states, self.client, available, self.pending_enable, observed)
+        self.app_list.render(self.apps, self.states, self.client, available, self.pending_enable, self.observed_routes)
 
     def show_rules(self, client=None):
         if self.dialog and self.dialog.winfo_exists():
@@ -1021,12 +1093,6 @@ class Picker:
             self.dialog = RulesDialog(self.root, self.send, self.apps, self.states, self.system["rules"],
                                       config_dir() / "logs" / LOG_FILENAME, client=client)
 
-    def system_options(self):
-        if self.dialog and self.dialog.winfo_exists():
-            self.dialog.lift()
-        elif not self.busy:
-            self.dialog = SystemOptions(self.root, self.send, self.system)
-
     def change_mode(self, mode):
         if self.system["mode"] != mode:
             self.send("system_mode", mode, "正在切换系统代理模式…")
@@ -1036,9 +1102,9 @@ class Picker:
         if self.system["enabled"]:
             self.send("system_disable", None, "正在恢复原 Windows 代理设置…")
             return
-        choice = self.selected_row() or self.system["choice"]
+        choice = self.system["choice"]
         if self.system["mode"] != "direct" and not choice:
-            self.status.set("请先在下方为系统代理选择节点，再开启开关。")
+            self.status.set("请先选择系统节点并点击「应用节点」。")
             return
         self.send("system_enable", (choice, False), "正在检查 Windows 设置并启动系统代理…")
 
@@ -1050,9 +1116,9 @@ class Picker:
             self.send("tun_disable", None, "正在释放 AntiWallTun 网卡和路由…")
             return
         self.select_client("system")
-        choice = self.selected_row() or self.system["choice"]
+        choice = self.system["choice"]
         if self.system["mode"] != "direct" and not choice:
-            self.status.set("请先在下方选择系统代理与 TUN 共用的节点，再开启虚拟网卡。")
+            self.status.set("请先选择系统与 TUN 共用的节点并点击「应用节点」。")
             return
         mode = {"direct": "直连", "rule": "规则", "global": "全局"}[self.system["mode"]]
         destination = "直接连接" if self.system["mode"] == "direct" else " / ".join(choice)
@@ -1066,7 +1132,7 @@ class Picker:
         if not messagebox.askyesno(
                 APP_NAME, f"开启 TUN 虚拟网卡？\n\n模式为{mode}，默认出口为{destination}。\n"
                 "TUN 会修改本机路由，接管更多程序的 TCP 和 UDP 流量。已开启的应用按进程优先分流。\n"
-                "常用私网地址已排除。公司有其他内网网段时，请先在「选项」里添加。\n\n"
+                "常用私网地址已排除。如有其他内网网段，请先在「设置」里添加。\n\n"
                 f"请先关闭其他 VPN 或 TUN。{activation}退出时会释放网卡。",
                 parent=self.root, default=messagebox.NO):
             return
@@ -1095,9 +1161,8 @@ class Picker:
             self.dialog.lift()
             return
         if not (self.closing or self.busy):
-            self.dialog = PathSettingsDialog(self.root, lambda: self.send(
-                "refresh_paths", None, "正在更新应用路径…"), focus_client,
-                tun_active=bool(self.system.get("tun_enabled")),
+            self.dialog = SettingsDialog(
+                self.root, self.send, self.system, focus_client,
                 on_change=lambda: self.status.set("TUN 启动方式已更新，下次开启时生效。"))
 
     def edit_application(self, client=None):
@@ -1171,6 +1236,21 @@ class Picker:
             self.candidates[self.client] = choice
         self.controls()
 
+    def _mark_nodes(self):
+        state = self.system if self.client == "system" else self.states[self.client]
+        saved = state["choice"]
+        active = state["enabled"] or state.get("tun_enabled")
+        marks = {}
+        if saved in self.rows:
+            marks[saved] = "使用中" if active and state.get("mode") != "direct" else "已应用"
+        selected = self.selected_row()
+        if selected and selected != saved:
+            marks[selected] = "待应用"
+        for choice in self.node_marks.keys() | marks.keys():
+            if self.node_marks.get(choice) != marks.get(choice):
+                self.tree.set(self.rows[choice], "state", marks.get(choice, ""))
+        self.node_marks = marks
+
     def refresh_nodes(self, reveal=False):
         filter_group = self.group_combo.get() if self.group_combo.current() > 0 else None
         query = self.node_query.get()
@@ -1182,6 +1262,9 @@ class Picker:
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
         self.row_choices = {}
+        self.node_marks = {}
+        self.hidden_nodes = []
+        only_available = self.available_only.get()
         for group, nodes in self.catalog.items():
             if filter_group is not None and group != filter_group:
                 continue
@@ -1193,14 +1276,18 @@ class Picker:
                     if not all(term in name for term in remaining):
                         continue
                 choice = (group, node)
-                row = self.tree.insert("", "end", values=(node, group, self.delay_text(choice)),
+                if only_available and not isinstance(self.results.get(choice), int):
+                    self.hidden_nodes.append(choice)
+                    continue
+                row = self.tree.insert("", "end", values=(node, "", group, self.delay_text(choice)),
                                        tags=self.delay_tags(choice))
                 self.rows[choice] = row
                 self.row_choices[row] = choice
-        filtered = bool(terms) or filter_group is not None
-        self.all_button.configure(text="筛选测速" if filtered else "全部测速")
+        self.filtered = bool(terms) or filter_group is not None or only_available
         match_text = f"匹配 {len(self.rows)} 个节点" if self.rows else "没有匹配的节点"
-        self.node_matches.set(match_text if filtered else "")
+        if not self.rows and self.hidden_nodes:
+            match_text = "正在检测可用节点…" if self.waiting else "暂无可用节点，可在「测延迟」中补测"
+        self.node_matches.set(match_text if self.filtered else "")
         self.tree.yview_moveto(0 if reveal else position)
         if candidate and tuple(candidate) in self.rows:
             row = self.rows[tuple(candidate)]
@@ -1217,9 +1304,9 @@ class Picker:
         if self.states[client]["enabled"]:
             self.send("disable", client, f"正在关闭 {name} 专用代理…")
             return
-        choice = self.selected_row() or self.states[client]["choice"]
+        choice = self.states[client]["choice"]
         if not choice:
-            self.status.set(f"先为 {name} 选中一个节点，再开启代理。" if self.catalog else "请先在订阅管理中添加订阅。")
+            self.status.set(f"请先为 {name} 选节点并点击「应用节点」。" if self.catalog else "请先添加订阅。")
             return
         self.send("enable", (client, choice), f"正在开启 {name} 专用代理…")
 
@@ -1276,7 +1363,7 @@ class Picker:
         if len(entries) > len(groups):
             notice = "部分订阅缺少节点文件，可在订阅管理中更新。"
         self.status.set(notice or ("请在订阅管理中添加订阅。" if not groups else
-                        ("订阅已保存。" if kind == "saved" else "点击系统代理或应用行，在下方选节点并点击「应用节点」。")))
+                        ("订阅已保存。" if kind == "saved" else "选中节点后，点击「应用节点」生效。")))
 
     def delay_text(self, choice):
         if choice in self.waiting:
@@ -1288,18 +1375,18 @@ class Picker:
         return ("unreachable",) if isinstance(self.results.get(choice), str) else ()
 
     def request_test(self, all_nodes=False):
-        if self.waiting or self.busy or self.stopped or self.closing:
-            return
         if all_nodes:
-            choices = list(self.rows)
-        else:
-            choice = self.selected_row()
-            choices = [choice] if choice else []
-        if choices:
-            self.test_total = len(choices)
-            self.waiting = set(choices)
-            self.update_rows(choices)
-            self.commands.put(("probe", choices))
+            self._probe_nodes(list(self.rows))
+        elif choice := self.selected_row():
+            self._probe_nodes([choice])
+
+    def _probe_nodes(self, choices):
+        if not choices or self.waiting or self.busy or self.stopped or self.closing:
+            return
+        self.test_total = len(choices)
+        self.waiting = set(choices)
+        self.update_rows(choices)
+        self.commands.put(("probe", choices))
 
     def update_progress(self):
         if self.waiting:
@@ -1308,12 +1395,18 @@ class Picker:
             self.progress.set(f"{len(self.catalog)} 个订阅 · {sum(map(len, self.catalog.values()))} 个节点")
 
     def update_rows(self, changed):
+        self.update_progress()
+        # A retest keeps the last completed result until its replacement arrives.
+        # Rebuild only when visibility changes, preserving subscription order.
+        if self.available_only.get() and (not self.rows or any(
+                (choice in self.rows) != isinstance(self.results.get(choice), int) for choice in changed)):
+            self.refresh_nodes()
+            return
         for choice in changed:
             row = self.rows.get(choice)
             if row:
                 self.tree.set(row, "delay", self.delay_text(choice))
                 self.tree.item(row, tags=self.delay_tags(choice))
-        self.update_progress()
         self.controls()
 
     def _ensure_tray(self):
@@ -1368,10 +1461,10 @@ class Picker:
             self.tray = None
 
     def close(self):
-        if (isinstance(self.dialog, PathSettingsDialog) and self.dialog.winfo_exists()
-                and self.dialog.service_panel.busy):
+        if isinstance(self.dialog, SettingsDialog) and self.dialog.winfo_exists():
             self.restore_window()
-            return
+            if not self.dialog.dismiss():
+                return
         if self.stopped:
             self.root.destroy()
         elif not self.closing:
@@ -1392,8 +1485,11 @@ class Picker:
             _, self.system, message, done = event
             if done:
                 self.busy = False
-                if isinstance(self.dialog, (RulesDialog, SystemOptions)) and self.dialog.winfo_exists():
+                if isinstance(self.dialog, RulesDialog) and self.dialog.winfo_exists():
                     self.dialog.destroy()
+                elif (isinstance(self.dialog, SettingsDialog) and self.dialog.winfo_exists()
+                      and self.dialog.pending == "system_options"):
+                    self.dialog.finish_save()
             if message:
                 self.status.set(message)
             self.controls()
@@ -1413,13 +1509,11 @@ class Picker:
             self.status.set(event[1])
             return
         if kind == "observed_routes":
-            self.observed_proxies, self.connected, self.recovery_status = event[1:]
+            self.observed_routes = event[1]
             previous = self.route_notice
-            self.route_notice = ""
-            if self.observed_proxies:
-                names = "、".join(f"{self.apps[c]['name']}（{alert.text}）" for c, alert in self.observed_proxies.items() if c in self.apps)
-                if names:
-                    self.route_notice = f"{names} · 检测到专用端口以外的连接，请在连接日志中核对实际代理链。"
+            names = "、".join(f"{self.apps[c]['name']}（{info.alert.text}）"
+                             for c, info in self.observed_routes.items() if info.alert and c in self.apps)
+            self.route_notice = f"{names} · 发现专用端口外连接，请核对日志。" if names else ""
             if (self.route_notice and self.route_notice != previous) or (previous and self.status.get() == previous):
                 self.status.set(self.route_notice)
             self.controls()
@@ -1443,6 +1537,9 @@ class Picker:
             self.client = selected or (self.client if self.client == "system" or self.client in self.apps else "antigravity")
             if isinstance(self.dialog, AppEditor) and self.dialog.winfo_exists():
                 self.dialog.saved()
+            elif (isinstance(self.dialog, SettingsDialog) and self.dialog.winfo_exists()
+                  and self.dialog.pending == "refresh_paths"):
+                self.dialog.finish_save()
             self.refresh_nodes(reveal=True)
             self.status.set(notice)
         elif kind == "state":
@@ -1464,8 +1561,12 @@ class Picker:
         elif kind == "startup_error":
             self.apps, self.states = event[1:3]
             self.status.set(event[-1])
-        elif (kind == "failed" and event[1] in ("save_rules", "system_options")
-              and isinstance(self.dialog, (RulesDialog, SystemOptions)) and self.dialog.winfo_exists()):
+        elif (kind == "failed" and event[1] in ("system_options", "refresh_paths")
+              and isinstance(self.dialog, SettingsDialog) and self.dialog.winfo_exists()):
+            self.dialog.finish_save(event[-1])
+            self.status.set(self.dialog.notice.get())
+        elif (kind == "failed" and event[1] == "save_rules"
+              and isinstance(self.dialog, RulesDialog) and self.dialog.winfo_exists()):
             self.dialog.failed(event[-1])
             self.status.set("设置未保存。")
         elif kind == "failed" and event[1] in ("add_app", "edit_app") and isinstance(self.dialog, AppEditor) and self.dialog.winfo_exists():

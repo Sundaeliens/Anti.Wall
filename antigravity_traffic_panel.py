@@ -215,7 +215,7 @@ class TrafficPanel(ttk.Frame):
         self.sync = ttk.Label(head, width=1, font=self.text_font, foreground=MUTED, anchor="e")
         for col, widget in enumerate((self.title, self.up, self.down, self.today, self.sync)):
             widget.grid(row=0, column=col, sticky="ew")
-        self.refresh = ttk.Button(head, text="刷新", width=6, command=on_refresh, style="Traffic.TButton",
+        self.refresh = ttk.Button(head, text="同步额度", width=9, command=on_refresh, style="Traffic.TButton",
                                   state="disabled")
         self.refresh.grid(row=0, column=5, padx=(10, 5))
         self.fold = ttk.Button(head, text="收起", width=6, command=self.toggle, style="Traffic.TButton")
