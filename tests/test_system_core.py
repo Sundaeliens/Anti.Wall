@@ -163,6 +163,7 @@ class TestClient {
                 time.sleep(0.01)
             self.assertIn(("process.test", "443", ["进程规则", "跟随 Codex", "two / same-name"]),
                           self.core.connection_snapshot().values())
+            self.assertIn("codex", self.core.traffic_sample["owners"].values())
             conn.request("GET", "/probe")
             self.assertEqual(conn.getresponse().read(), b"app")
         self.choices["codex"] = ("two", "other")

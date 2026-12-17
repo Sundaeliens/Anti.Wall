@@ -3,6 +3,7 @@
 import gc
 import time
 import tkinter as tk
+from tkinter import font
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -13,7 +14,8 @@ from antigravity_traffic_panel import BLUE, ORANGE, RED, TrafficPanel
 def sample(count=1, **changes):
     now = int(time.time())
     rows = [dict(id=str(i), name=f"订阅 {i}", used=1024**3, total=4 * 1024**3,
-                 updated=now, expire=None, stale=False, estimated=False) for i in range(count)]
+                 updated=now, expire=None, stale=False, estimated=False, today=0, by_app={})
+            for i in range(count)]
     return dict(dict(up=2048, down=1024**2, today=1024**3, syncing=False, last_sync=now,
                      rows=rows), **changes)
 
@@ -48,8 +50,15 @@ class TrafficPanelTests(TestCase):
             full = p.winfo_height()
             data = sample(6)
             data["rows"][0]["name"] = "长名称" * 150
+            data["rows"][0].update(today=1023 * 1024**2, used=1023 * 1024**2, total=1023 * 1024**3)
             p.render(data)
             self.root.update()
+            row = p.rows["0"]
+            self.assertLess(row.bar.winfo_x(), row.today.winfo_x())
+            self.assertLess(row.today.winfo_x(), row.amount.winfo_x())
+            for label in (row.today, row.amount, row.remaining, row.percent):
+                width = font.Font(root=self.root, font=label["font"]).measure(label["text"])
+                self.assertGreaterEqual(label.winfo_width(), width + 2, (scale, label["text"]))
             self.assertEqual(full, p.winfo_height())
             self.assertTrue(p.scroll.winfo_ismapped())
             p.fold.invoke()
@@ -137,5 +146,51 @@ class TrafficPanelTests(TestCase):
         self.refresh.assert_called_once_with()
         p.today.event_generate("<Button-1>")
         self.assertIn("Codex    1.00 GB", info.call_args.args[1])
-        p.rows["0"].percent.event_generate("<Button-1>")
-        self.assertIn("套餐到期", info.call_args.args[1])
+        row = p.rows["0"]
+        row.percent.event_generate("<Button-1>")
+        self.root.update()
+        self.assertIn("套餐到期", row.details.quota["text"])
+        self.assertIn("上次同步", row.details.quota["text"])
+        self.assertEqual(row.today["text"], "今日 0 B")
+        self.assertIn("今天还没有记录", row.details.apps.item(row.details.apps.get_children()[0], "values")[0])
+        self.assertFalse(row.details.scroll.winfo_ismapped())
+
+    def test_details_use_selected_subscription_only_and_update_while_open(self):
+        p = self.panel()
+        data = sample(2, by_app={"Other": 1024})
+        data["rows"][0].update(today=1024, by_app={"Other": 1024})
+        item = data["rows"][1]
+        item.update(used=None, total=None, today=3072, by_app={"A": 1024, "B": 2048, "C": 0})
+        p.render(data)
+        self.root.update()
+        row = p.rows["1"]
+        self.assertEqual(row.today["text"], "今日 3.00 KB")
+        row.today.event_generate("<Button-1>")
+        self.root.update()
+        detail = row.details
+        self.assertEqual(detail.name["text"], "订阅 1")
+        self.assertEqual(detail.today["text"], "今日已用  3.00 KB")
+        self.assertEqual([detail.apps.item(i, "values") for i in detail.apps.get_children()],
+                         [("B", "2.00 KB"), ("A", "1.00 KB")])
+        self.assertIn("未提供", detail.note["text"])
+        item.update(by_app={f"程序 {i}": i for i in range(1, 51)}, today=1275)
+        p.render(data)
+        self.root.update()
+        self.assertTrue(detail.scroll.winfo_ismapped())
+        self.assertLess(detail.winfo_height(), self.root.winfo_screenheight())
+        detail.apps.yview_moveto(1)
+        position = detail.apps.yview()
+        self.assertGreater(position[0], 0)
+        item.update(today=1276, by_app={**item["by_app"], "程序 50": 51})
+        p.render(data)
+        self.root.update()
+        self.assertEqual(detail.apps.yview(), position)
+        self.assertEqual(detail.today["text"], "今日已用  1.25 KB")
+        item.update(today=0, by_app={})
+        p.render(data)
+        self.root.update()
+        self.assertEqual(detail.today["text"], "今日已用  0 B")
+        self.assertFalse(detail.scroll.winfo_ismapped())
+        self.assertEqual(len(detail.apps.get_children()), 1)
+        p.render(sample(1))
+        self.assertFalse(detail.winfo_exists())

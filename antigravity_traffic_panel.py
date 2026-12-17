@@ -4,6 +4,8 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import font, messagebox, ttk
 
+from antigravity_brand import ICON_PATH
+
 
 BLUE = "#1765c1"
 ORANGE = "#bf630a"
@@ -29,24 +31,117 @@ def _stamp(value, pattern="%Y-%m-%d %H:%M"):
     return "—"
 
 
+class _UsageDetails(tk.Toplevel):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.withdraw()
+        self.title("订阅流量")
+        if self.tk.call("tk", "windowingsystem") == "win32":
+            self.iconbitmap(str(ICON_PATH))
+        root = owner.winfo_toplevel()
+        self.transient(root)
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+        body = ttk.Frame(self, padding=(16, 12))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+        header = ttk.Frame(body)
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self.today = ttk.Label(header, style="Section.TLabel", foreground=BLUE)
+        self.today.pack(side="right", padx=(12, 0))
+        self.name = ttk.Label(header, style="Section.TLabel", width=1)
+        self.name.pack(fill="x", expand=True)
+
+        self.apps = ttk.Treeview(body, columns=("app", "used"), show="headings", height=5,
+                                 selectmode="none")
+        self.apps.heading("app", text="应用 / 入口", anchor="w")
+        self.apps.heading("used", text="今日上传 + 下载", anchor="e")
+        self.apps.column("app", width=300, anchor="w")
+        self.apps.column("used", width=170, anchor="e", stretch=False)
+        self.apps.grid(row=1, column=0, sticky="nsew")
+        self.scroll = ttk.Scrollbar(body, command=self.apps.yview)
+        self.apps.configure(yscrollcommand=self._scroll)
+        self.quota = ttk.Label(body, justify="left")
+        self.quota.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        self.note = ttk.Label(body, style="Muted.TLabel", justify="left")
+        self.note.grid(row=3, column=0, columnspan=2, sticky="w")
+        ttk.Button(body, text="关闭", command=self.destroy, style="Primary.TButton").grid(
+            row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        self.render(owner.data, owner.badge["text"])
+        self.update_idletasks()
+        width = min(self.winfo_reqwidth() + self.scroll.winfo_reqwidth(), self.winfo_screenwidth() - 32)
+        height = min(self.winfo_reqheight(), self.winfo_screenheight() - 85)
+        x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - height) // 2
+        self.geometry(f"{width}x{height}+{x}+{max(32, y)}")
+        self.minsize(width, min(300, height))
+        self.deiconify()
+        self.grab_set()
+
+    def _scroll(self, first, last):
+        self.scroll.set(first, last)
+        if float(first) > 0 or float(last) < 1:
+            self.scroll.grid(row=1, column=1, sticky="ns")
+        else:
+            self.scroll.grid_remove()
+
+    def render(self, row, status):
+        self.name.configure(text=row["name"])
+        self.today.configure(text=f"今日已用  {_size(row.get('today', 0))}")
+        ordered = sorted(row.get("by_app", {}).items(), key=lambda item: (-item[1], item[0]))
+        items = [(name, _size(value)) for name, value in ordered if value]
+        if not items:
+            items = [("今天还没有记录到代理流量。", "—")]
+        # Update rows in place so that live samples don't jump back to the top.
+        existing = self.apps.get_children()
+        for index, values in enumerate(items):
+            if index < len(existing):
+                self.apps.item(existing[index], values=values)
+            else:
+                self.apps.insert("", "end", values=values)
+        if len(existing) > len(items):
+            self.apps.delete(*existing[len(items):])
+
+        if row["stale"]:
+            status = "最近一次同步失败"
+        used, total = row["used"], row["total"]
+        remaining = max(0, total - used) if total and used is not None else None
+        self.quota.configure(text=(
+            f"套餐已用  {_size(used)} / {_size(total)}    剩余  {_size(remaining)}    {status}\n"
+            f"上次同步  {_stamp(row['updated'])}    套餐到期  {_stamp(row['expire'])}"))
+        if used is None:
+            billing = ("请检查网络或更新订阅后重试。" if row["stale"] else
+                       "订阅来源未提供完整的用量和套餐总量。")
+        else:
+            billing = ("套餐已用量含本机估算，" if row["estimated"] else "") + "实际扣量以订阅商数据为准。"
+        self.note.configure(text=(
+            "仅统计本机经 Anti.Wall 记录的代理流量，每天零点重新累计。\n"
+            "系统代理与 TUN 按连接采样估算，部分短连接可能未计入。\n" + billing))
+
+
 class _UsageRow(ttk.Frame):
     def __init__(self, owner):
         super().__init__(owner.body, height=owner.row_height, cursor="hand2")
         self.grid_propagate(False)
         self.rowconfigure(0, weight=1)
-        for col, weight in enumerate((15, 10, 23, 24, 18, 10)):
+        for col, weight in enumerate((13, 9, 16, 15, 23, 15, 9)):
             self.columnconfigure(col, weight=weight, uniform="usage")
-        self.name, self.badge, self.amount, self.remaining, self.percent = (
+        self.name, self.badge, self.today, self.amount, self.remaining, self.percent = (
             ttk.Label(self, width=1, anchor="w" if i < 2 else "e", font=owner.text_font)
-            for i in (0, 1, 3, 4, 5)
+            for i in (0, 1, 3, 4, 5, 6)
         )
+        self.today.configure(foreground=BLUE, cursor="hand2", takefocus=1)
+        for key in ("<Return>", "<space>"):
+            self.today.bind(key, self._details)
         self.bar = tk.Canvas(self, width=1, height=12, bg="white", bd=0, highlightthickness=0)
         self.track = self.bar.create_line(0, 6, 0, 6, width=8, capstyle="round", fill="#e0eefc")
         self.fill = self.bar.create_line(0, 6, 0, 6, width=8, capstyle="round")
         self.ratio = 0
         self.bar.bind("<Configure>", self._draw)
-        self.data = None
-        for col, child in enumerate((self.name, self.badge, self.bar, self.amount, self.remaining, self.percent)):
+        self.data = self.details = None
+        for col, child in enumerate((self.name, self.badge, self.bar, self.today,
+                                     self.amount, self.remaining, self.percent)):
             child.grid(row=0, column=col, sticky="ew", padx=(0, 5) if col < 3 else (4, 0))
         for widget in (self, *self.winfo_children()):
             widget.bind("<MouseWheel>", owner.wheel)
@@ -79,24 +174,18 @@ class _UsageRow(ttk.Frame):
         self.badge.configure(text=status, foreground=tint)
         self.bar.itemconfigure(self.fill, fill=color, state="normal" if self.ratio else "hidden")
         self._draw()
+        self.today.configure(text=f"今日 {_size(row.get('today', 0))}")
         self.amount.configure(text=f"{_size(used)} / {_size(total)}" if known else "—")
         self.remaining.configure(text=f"剩余 {_size(max(0, total - used))}" if known else "—", foreground=MUTED)
         self.percent.configure(text=f"{ratio:.2%}" if known else "—", foreground=color if known else MUTED)
+        if self.details and self.details.winfo_exists():
+            self.details.render(row, status)
 
     def _details(self, event):
-        row = self.data
-        status = "最近一次同步失败" if row["stale"] else self.badge["text"]
-        remaining = max(0, row["total"] - row["used"]) if row["total"] else None
-        message = (f"{row['name']}  ·  {status}\n\n"
-                   f"已用    {_size(row['used'])}    /    总量    {_size(row['total'])}\n"
-                   f"剩余    {_size(remaining)}\n"
-                   f"上次同步    {_stamp(row['updated'])}\n套餐到期    {_stamp(row['expire'])}")
-        if row["estimated"]:
-            message += "\n\n已用量含本机估算，实际扣量以订阅商数据为准。"
-        elif row["used"] is None:
-            message += ("\n\n请检查网络或更新订阅后重试。" if row["stale"] else
-                        "\n\n订阅来源未提供完整的用量和套餐总量。")
-        messagebox.showinfo("订阅流量", message, parent=self)
+        if self.details and self.details.winfo_exists():
+            self.details.lift()
+        else:
+            self.details = _UsageDetails(self)
 
 
 class TrafficPanel(ttk.Frame):

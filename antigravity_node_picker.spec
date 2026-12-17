@@ -78,6 +78,13 @@ service_hash = hashlib.sha256(service_exe.read_bytes()).hexdigest()
 (guard_build / "antigravity_service_digest.py").write_text(f"SERVICE_SHA256 = {service_hash!r}\n", encoding="ascii")
 datas.append((str(service_exe), "."))
 
+# Keep the embedded worker in dist. Publish the main program and its companion
+# files to release by default, while honoring a custom PyInstaller --distpath.
+if Path(CONF["distpath"]).resolve() == (entry.parent / "dist").resolve():
+    release = entry.parent / "release"
+    release.mkdir(exist_ok=True)
+    CONF["distpath"] = str(release)
+
 a = Analysis([str(entry)], pathex=[str(guard_build)], binaries=[], datas=datas,
              hiddenimports=["antigravity_guard_digest", "antigravity_service_digest"],
              hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False)
@@ -93,6 +100,7 @@ if core_out.resolve() != core_source.resolve():
 # Only release files are allowed in a portable archive, even if the chosen
 # output directory already has a personal config, providers, or logs.
 dist = Path(CONF["distpath"])
+shutil.copy2(notes, dist / (build_name + "-版本记录.txt"))
 with ZipFile(dist / (build_name + "-无配置.zip"), "w", compression=ZIP_DEFLATED) as archive:
     archive.write(dist / (build_name + ".exe"), build_name + ".exe")
     archive.write(notes, notes.name)

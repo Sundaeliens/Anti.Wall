@@ -7,3 +7,5 @@
 .gitattributes text eol=lf
 .gitignore text eol=lf
 *.ico binary
+/release/**/*.exe binary
+/release/**/*.zip binary

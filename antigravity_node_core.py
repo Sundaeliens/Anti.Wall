@@ -206,6 +206,7 @@ class DedicatedCore:
         self._running_routes = {}
         self._preview = None
         self.traffic_sample = None
+        self._process_selectors = {}
         self.core_source = core_dir() / "mihomo.exe"
         # Source checkouts can use the installed engine for development.
         if not getattr(sys, "frozen", False) and not self.core_source.is_file():
@@ -378,6 +379,7 @@ class DedicatedCore:
         groups = {key: name for name, key in self._keys.items()}
         snapshots = {}
         counters = {}
+        owners = {}
         for row in rows or ():
             if not isinstance(row, dict) or not isinstance(row.get("metadata"), dict):
                 continue
@@ -403,10 +405,18 @@ class DedicatedCore:
                 up, down = _byte_count(row.get("upload")), _byte_count(row.get("download"))
                 if up is not None and down is not None:
                     counters[row["id"]] = [provider, up, down]
+                    # A domain can follow an app's node from any browser. Only
+                    # process matches identify an app on a shared listener.
+                    if self._process_selectors and str(row.get("rule")).lower().startswith("process"):
+                        target = row["chains"][-1]
+                        if isinstance(target, str) and target in self._process_selectors:
+                            owners[row["id"]] = self._process_selectors[target]
         # Kernel totals include short-lived connections and, for shared
         # listeners, direct traffic. Only known proxy chains identify a plan.
         self.traffic_sample = dict(up=_byte_count(payload.get("uploadTotal")),
                                    down=_byte_count(payload.get("downloadTotal")), connections=counters)
+        if owners:
+            self.traffic_sample["owners"] = owners
         return snapshots
 
     def delay(self, group, node):

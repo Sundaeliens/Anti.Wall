@@ -50,6 +50,10 @@ def _bypass_rules(extra):
             yield f"{kind},{network},DIRECT,no-resolve"
 
 
+def _selector_name(target):
+    return "系统节点" if target == "system" else "跟随 " + CLIENT_NAMES.get(target, target)
+
+
 def _plan(settings, rules, choices, keys, catalog, *, system_apps=None, tun_apps=None, internal_image=None):
     """Compile the policy into Mihomo rules and independent per-target selectors."""
     mode = settings["mode"]
@@ -65,7 +69,7 @@ def _plan(settings, rules, choices, keys, catalog, *, system_apps=None, tun_apps
             return fallback
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", target):
             raise ValueError("系统代理规则中的应用标识无效。")
-        name = "系统节点" if target == "system" else "跟随 " + CLIENT_NAMES.get(target, target)
+        name = _selector_name(target)
         selectors[name] = keys[choice[0]] + " | " + choice[1]
         return name
 
@@ -208,5 +212,7 @@ class SystemCore(DedicatedCore):
                 raise RuntimeError("系统代理回滚失败，已关闭系统代理内核。") from exc
             raise
         self._active = (payload, selectors)
+        apps = tun_apps if tun_apps is not None else system_apps
+        self._process_selectors = {_selector_name(app): app for app in (apps or {})}
         self._running_routes, self._keys = routes, keys
         self.profiles, self._files = profiles, files

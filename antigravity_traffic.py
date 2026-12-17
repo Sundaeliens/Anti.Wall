@@ -1,4 +1,4 @@
-"""Per-listener counters and provider-reported quotas, owned by the picker worker."""
+"""Daily listener and subscription usage, separate from provider-reported quotas."""
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -25,19 +25,31 @@ def _count(value):
     return type(value) is int and 0 <= value < 10**22
 
 
+def _counts(row):
+    if not isinstance(row, dict):
+        return Counter()
+    return Counter({k: v for k, v in row.items() if _count(v) and v})
+
+
 def _load(path, today):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        daily = data.get("daily", {}) if data.get("day") == today else {}
         accounts = {}
         for key, row in data.get("accounts", {}).items():
             if (all(_count(row.get(k)) for k in ("used", "total", "updated", "extra"))
                     and row["total"] and (row.get("expire") is None or _count(row["expire"]))):
                 accounts[key] = {k: row.get(k) for k in ("used", "total", "updated", "expire", "extra")}
-        return accounts, Counter({k: v for k, v in daily.items() if _count(v)})
+        if data.get("day") != today:
+            return accounts, Counter(), {}
+        # Older caches contain listener totals only. They cannot tell us
+        # which subscription was used before a node switch.
+        breakdown = data.get("by_subscription")
+        if not isinstance(breakdown, dict):
+            breakdown = {}
+        return accounts, _counts(data.get("daily")), {k: _counts(v) for k, v in breakdown.items()}
     except (OSError, ValueError, AttributeError, TypeError):
         # A missing or damaged statistics cache must never stop the proxy.
-        return {}, Counter()
+        return {}, Counter(), {}
 
 
 def _delta(value, before):
@@ -49,7 +61,7 @@ class TrafficMonitor:
         self.path = store.data_dir / "traffic.json"
         self.verge_dir = store.verge_dir
         self.day = date.today().isoformat()
-        self.accounts, self.daily = _load(self.path, self.day)
+        self.accounts, self.daily, self.by_subscription = _load(self.path, self.day)
         self.entries = {}
         self.groups = {}
         self.stale = set()
@@ -65,7 +77,8 @@ class TrafficMonitor:
         self.next_save = time.monotonic() + SAVE_SECONDS
         if not self.dirty:
             return
-        state = dict(day=self.day, daily=self.daily, accounts=self.accounts)
+        state = dict(day=self.day, daily=self.daily, accounts=self.accounts,
+                     by_subscription=self.by_subscription)
         try:
             atomic_write(self.path, json.dumps(state, indent=2).encode("utf-8"))
             self.dirty = False
@@ -93,9 +106,10 @@ class TrafficMonitor:
         self.entries = {_source_key(e): e for e in entries}
         self.groups = {e["name"]: key for key, e in self.entries.items()}
         self.stale.intersection_update(self.entries)
-        for key in self.accounts.keys() - self.entries.keys():
-            del self.accounts[key]
-            self.dirty = True
+        for records in (self.accounts, self.by_subscription):
+            for key in records.keys() - self.entries.keys():
+                del records[key]
+                self.dirty = True
         for key in self.pending.keys() - self.entries.keys():
             self.pending.pop(key).cancel()
         if downloaded is not None:
@@ -127,35 +141,41 @@ class TrafficMonitor:
         if not self.pending:
             self._save()
 
-    def _add(self, key, amount):
-        if amount and key in self.accounts:
+    def _add(self, key, client, amount):
+        if not amount or key not in self.entries:
+            return
+        # Local counters work even if the subscription has no quota API.
+        if key not in self.by_subscription:
+            self.by_subscription[key] = Counter()
+        self.by_subscription[key][client] += amount
+        if key in self.accounts:
             self.accounts[key]["extra"] += amount
-            self.dirty = True
 
     def _meter(self, client, core, counters, selected, now):
         last = self.previous.get(client)
         if not last or last[0] is not core:
-            last = (core, now - 1, {}, selected)
+            last = (core, now - 1, {"up": 0, "down": 0}, selected)
         _, then, before, previous_key = last
         self.previous[client] = (core, now, counters, selected)
         elapsed = max(0.001, now - then)
         if (client not in ("system", "tun") and selected and selected == previous_key
-                and counters["up"] is not None and counters["down"] is not None):
+                and all(sample.get(k) is not None for sample in (before, counters) for k in ("up", "down"))):
             # A dedicated port is pinned to one provider. The core totals
             # include short requests which closed in between two samples.
-            up, down = (_delta(counters[k], before.get(k) or 0) for k in ("up", "down"))
-            self._add(selected, up + down)
+            up, down = (_delta(counters[k], before[k]) for k in ("up", "down"))
+            self._add(selected, client, up + down)
         else:
             # System and TUN also carry DIRECT and may use multiple providers.
             # Attribute only measured proxy chains, never the entire NIC.
             up = down = 0
             old = before.get("connections", {})
+            owners = counters.get("owners", {})
             for ident, (group, sent, received) in counters["connections"].items():
                 _, a, b = old.get(ident, (None, 0, 0))
                 du, dd = _delta(sent, a), _delta(received, b)
                 up += du
                 down += dd
-                self._add(self.groups.get(group), du + dd)
+                self._add(self.groups.get(group), owners.get(ident, client), du + dd)
         self.up += up / elapsed
         self.down += down / elapsed
         if up or down:
@@ -168,6 +188,7 @@ class TrafficMonitor:
         if self.day != day:
             self.day = day
             self.daily.clear()
+            self.by_subscription.clear()
             self.dirty = True
         self.up = self.down = 0
         for client in self.previous.keys() - cores.keys():
@@ -185,19 +206,25 @@ class TrafficMonitor:
             self._save()
 
     def snapshot(self, names):
+        labels = dict(names, system="系统代理", tun="TUN 虚拟网卡")
+
+        def by_app(counts):
+            result = Counter()
+            for client, amount in counts.items():
+                result[labels.get(client, "已移除应用")] += amount
+            return dict(result)
+
         rows = []
         for key, entry in self.entries.items():
             info = self.accounts.get(key, {})
             extra = info.get("extra", 0)
+            usage = self.by_subscription.get(key, {})
             rows.append(dict(id=entry["id"], name=entry["name"], total=info.get("total"),
+                             today=sum(usage.values()), by_app=by_app(usage),
                              used=info["used"] + extra if info else None, updated=info.get("updated"),
                              expire=info.get("expire"), stale=key in self.stale, estimated=bool(extra)))
-        labels = dict(names, system="系统代理", tun="TUN 虚拟网卡")
-        by_app = Counter()
-        for key, count in self.daily.items():
-            by_app[labels.get(key, "已移除应用")] += count
         return dict(rows=rows, up=round(self.up), down=round(self.down), today=sum(self.daily.values()),
-                    by_app=dict(by_app), syncing=bool(self.pending),
+                    by_app=by_app(self.daily), syncing=bool(self.pending),
                     last_sync=max((r["updated"] for r in rows if r["updated"]), default=None))
 
     def close(self):

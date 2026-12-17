@@ -60,6 +60,7 @@ class TrafficSampleTests(unittest.TestCase):
 
     def test_system_uses_actual_provider_not_rule_label(self):
         core = SystemCore(profiles={"订阅甲": ""})
+        core._process_selectors = {"跟随 Codex": "codex"}
         meta = dict(self.meta, inboundName="system-local", inboundPort=core.port)
         tagged = core._keys["订阅甲"] + " | 线路"
         row = dict(self.row, metadata=meta, rule="DomainSuffix", rulePayload="test.local",
@@ -67,11 +68,14 @@ class TrafficSampleTests(unittest.TestCase):
         core._request = Mock(return_value=dict(connections=[row, dict(row, id="unmatched", chains=["DIRECT"])]))
         self.assertIn("域名后缀 test.local", core.connection_snapshot()["live"][2])
         self.assertEqual(core.traffic_sample["connections"], {"live": ["订阅甲", 20, 50]})
+        self.assertNotIn("owners", core.traffic_sample)
 
     def test_tun_round_trip_transports_sample_without_an_extra_request(self):
         core = TunCore(profiles={"订阅甲": ""})
         tagged = core._keys["订阅甲"] + " | 线路"
-        row = dict(self.row, metadata=dict(self.meta, type="Tun"), chains=[tagged], rule="ProcessPath")
+        core._process_selectors = {"跟随 Codex": "codex"}
+        row = dict(self.row, metadata=dict(self.meta, type="Tun"),
+                   chains=[tagged, "跟随 Codex"], rule="ProcessPathRegex")
         core._request = Mock(side_effect=[dict(uploadTotal=40, downloadTotal=90, connections=[
             row, dict(row, id="local", metadata=self.meta)]), TimeoutError()])
         core.configure = Mock()
@@ -91,10 +95,11 @@ class TrafficSampleTests(unittest.TestCase):
             session_client.sock = gui
             session_client._call("configure", timeout=3)
             self.assertEqual(session_client.connection_snapshot(), {
-                "live": ["test.local", 443, ["进程规则", "订阅甲 / 线路"]]})
+                "live": ["test.local", 443, ["进程规则", "跟随 Codex", "订阅甲 / 线路"]]})
             core._request.assert_called_once()
             self.assertEqual(session_client.traffic_sample, dict(
-                up=40, down=90, connections={"live": ["订阅甲", 20, 50]}))
+                up=40, down=90, connections={"live": ["订阅甲", 20, 50]}, owners={"live": "codex"}))
+            self.assertNotIn("PRIVATE", str(session_client.traffic_sample))
             with self.assertRaises(RuntimeError):
                 session_client.connection_snapshot()
             self.assertIsNone(session_client.traffic_sample)
