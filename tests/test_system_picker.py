@@ -33,6 +33,9 @@ class SystemPickerTests(TestCase):
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             nodes = [stack.enter_context(local_node(name)) for name in ("system", "first", "second")]
             store = SubscriptionStore(data_dir=root, verge_dir=root / "no-verge")
+            # The fixture models a cached provider only. Never contact provider.invalid.
+            from antigravity_subscription_update import save_schedule, DEFAULT_SCHEDULE
+            save_schedule(root, dict(DEFAULT_SCHEDULE, enabled=False))
             digest = store._store_payload(json.dumps({"proxies": nodes}).encode())
             store.save([dict(id="A", name="local", kind="url", source="https://provider.invalid/test",
                              cache=digest)])

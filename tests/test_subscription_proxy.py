@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 if os.name == "nt":
     from antigravity_node_core import DedicatedCore
     from antigravity_routes import ClientRoutes
+    from antigravity_subscription_update import SubscriptionBatch
     from antigravity_subscriptions import SubscriptionStore, _download
 
 
@@ -40,7 +41,7 @@ class Endpoint(BaseHTTPRequestHandler):
             self.send_response(308)
             self.send_header("Location", "/final")
             self.end_headers()
-        elif path == "/fail":
+        elif path == "/fail" or getattr(self.server, "offline", False):
             self.send_error(500)
         else:
             self.send_response(200)
@@ -118,6 +119,37 @@ class SubscriptionProxyTests(unittest.TestCase):
             self.routes.save_subscriptions(self.routes.entries, {"seed"})
         self.assertEqual(self.origin.requests, ["/start", "/next", "/final"])
         self.assertFalse(self.node.requests)
+
+    def test_local_failure_uses_cached_node_even_with_all_switches_off(self):
+        self.origin.offline = True
+        self.routes.save_subscriptions(self.routes.entries, {"seed"})
+        self.assertEqual(self.origin.requests, ["/start", "/next", "/final"])
+        self.assertEqual(self.node.requests, ["/start", "/next", "/final"])
+        self.assertGreater(self.routes.store.load()[0]["updated_at"], 0)
+        self.assertFalse(self.routes.cores)
+
+    def test_auto_refresh_keeps_active_core_and_loads_new_nodes_on_demand(self):
+        routes = self.routes
+        routes.select("codex", ("seed", "node"), enable=True)
+        active = routes.cores["codex"]
+        old_profiles = active.profiles.copy()
+        self.origin.offline = True
+        changed = json.loads(self.node.payload)
+        changed["proxies"].append(dict(changed["proxies"][0], name="second"))
+        self.node.payload = json.dumps(changed).encode()
+        work = SubscriptionBatch(routes)
+        with patch.object(active, "reload_profiles", wraps=active.reload_profiles) as reload:
+            quotas, groups = work.publish(routes, work.automatic(), None)
+            self.assertEqual(groups, {"seed"})
+            self.assertIn("seed", quotas)
+            self.assertEqual(routes.catalog["seed"], ["node", "second"])
+            self.assertEqual(active.profiles, old_profiles)
+            self.assertEqual(active.selected(), ("seed", "node"))
+            reload.assert_not_called()
+            routes.store.prune(routes.entries)
+            routes.select("codex", ("seed", "second"))
+            self.assertEqual(active.selected(), ("seed", "second"))
+            reload.assert_called_once()
 
     def test_https_uses_connect_with_no_proxy_wildcard(self):
         self.node.reject_tunnel = True

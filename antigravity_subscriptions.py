@@ -21,6 +21,10 @@ _CACHE_DIGEST = re.compile(r"[0-9a-f]{64}")
 _MAX_BYTES = 16 * 1024 * 1024
 
 
+class DownloadError(ValueError):
+    """A failed request may be retried via another route, unlike a disk error."""
+
+
 def _safe_filename(value):
     return bool(value and value not in (".", "..") and Path(value).name == value
                 and not any(c in value for c in '/\\:*?"<>|') and not Path(value).is_reserved()
@@ -72,12 +76,15 @@ class _SelectedNodeProxy(ProxyHandler):
 
 
 @contextmanager
-def _subscription_response(source, proxy_port=None):
+def _subscription_response(source, proxy_port=None, *, local=False):
     """Use the same request settings for quota lookups and provider downloads."""
     request = Request(_request_url(source), headers={"User-Agent": "clash.meta", "Accept-Encoding": "identity"})
     handlers = [_SubscriptionRedirect()]
     if proxy_port is not None:
         handlers.append(_SelectedNodeProxy(proxy_port))
+    elif local:
+        # An explicit local download must not inherit WinINET or HTTP_PROXY.
+        handlers.append(ProxyHandler({}))
     try:
         opener = build_opener(*handlers)
     except FileNotFoundError:
@@ -109,7 +116,7 @@ def _subscription_response(source, proxy_port=None):
 
 def _download(source, proxy_port=None, *, with_header=False):
     deadline = time.monotonic() + 15
-    with _subscription_response(source, proxy_port) as response:
+    with _subscription_response(source, proxy_port, local=True) as response:
         data = bytearray()
         length = response.headers.get("Content-Length", "").strip()
         while len(data) <= _MAX_BYTES:
@@ -244,6 +251,9 @@ class SubscriptionStore:
                 if not isinstance(digest, str) or not _CACHE_DIGEST.fullmatch(digest):
                     raise ValueError("订阅缓存索引无效。")
                 entry["cache"] = digest
+            stamp = row.get("updated_at")
+            if type(stamp) is int and 0 < stamp < 253402300800:
+                entry["updated_at"] = stamp
             clean.append(entry)
         return clean
 
@@ -259,10 +269,13 @@ class SubscriptionStore:
         for entry in entries:
             old = previous.get(entry["id"], {})
             entry.pop("cache", None)
+            entry.pop("updated_at", None)
             if (entry["id"] not in refresh_ids and old.get("kind") == entry["kind"]
                     and old.get("source") == entry["source"]):
                 if old.get("cache"):
                     entry["cache"] = old["cache"]
+                    if old.get("updated_at"):
+                        entry["updated_at"] = old["updated_at"]
                 continue
             pending.append(entry)
         needs_proxy = proxy_route is not None and any(entry["kind"] == "url" for entry in pending)
@@ -271,7 +284,10 @@ class SubscriptionStore:
                 if entry["kind"] == "clash":
                     payload = self._read_clash(entry)
                 else:
-                    payload, header = _download(entry["source"], port, with_header=True)
+                    try:
+                        payload, header = _download(entry["source"], port, with_header=True)
+                    except (OSError, ValueError) as exc:
+                        raise DownloadError(str(exc)) from None
                 entry["cache"] = self._store_payload(payload)
                 try:
                     quotas[entry["id"]] = (fetch_quota(entry, self.verge_dir) if entry["kind"] == "clash"

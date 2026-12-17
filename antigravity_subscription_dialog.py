@@ -1,13 +1,115 @@
 """Manage the profiles used by the private Antigravity proxy."""
 
 import tkinter as tk
+from datetime import datetime
 from tkinter import messagebox, ttk
 from uuid import uuid4
 from antigravity_brand import ICON_PATH
+from antigravity_subscription_update import DEFAULT_SCHEDULE, validate_schedule
+from antigravity_system_panel import _Switch
+
+
+def _schedule_text(schedule):
+    if not schedule["enabled"]:
+        return "自动更新已关闭"
+    return ("启动时 · " if schedule["startup"] else "") + f"每天 {schedule['time']}"
+
+
+def _last_success(row):
+    if not row:
+        return ""
+    try:
+        stamp = datetime.fromtimestamp(row.get("updated_at")).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        stamp = "未记录"
+    return "上次成功  " + stamp
+
+
+class ScheduleDialog(tk.Toplevel):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.withdraw()
+        self.iconbitmap(str(ICON_PATH))
+        self.title("订阅自动更新")
+        self.transient(owner)
+        self.resizable(False, False)
+        current = owner.schedule
+        self.enabled = current["enabled"]
+        self.startup = tk.BooleanVar(self, value=current["startup"])
+        self.time = tk.StringVar(self, value=current["time"])
+        self.error = tk.StringVar(self)
+
+        form = ttk.Frame(self, padding=(20, 14, 20, 16))
+        form.pack(fill="both", expand=True)
+        header = ttk.Frame(form)
+        header.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Label(header, text="自动更新订阅", style="Heading.TLabel").pack(side="left")
+        self.switch = _Switch(header, self._toggle)
+        self.switch.pack(side="right")
+        self.state_label = ttk.Label(header, style="Muted.TLabel")
+        self.state_label.pack(side="right", padx=(12, 4))
+        ttk.Separator(form).grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 12))
+        ttk.Label(form, text="每天").grid(row=2, column=0, sticky="w")
+        self.daily = ttk.Entry(form, width=7, textvariable=self.time)
+        self.daily.grid(row=2, column=1, sticky="ew", padx=8, pady=4)
+        ttk.Label(form, text="本机时间（24 小时制）").grid(row=2, column=2, sticky="w")
+        self.startup_check = ttk.Checkbutton(form, text=" 启动 Anti.Wall 时也更新", variable=self.startup)
+        self.startup_check.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        ttk.Label(form, text="定时更新仅在 Anti.Wall 运行时执行。\n本机网络下载失败后，将自动用已有节点重试。",
+                  style="Muted.TLabel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(form, textvariable=self.error, foreground="#b02818").grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=6)
+        actions = ttk.Frame(form)
+        actions.grid(row=6, column=0, columnspan=3, sticky="e")
+        ttk.Button(actions, text="取消", command=self._close).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="保存设置", command=self._save, style="Primary.TButton").pack(side="left")
+        self._controls()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda event: self._close())
+        self.update_idletasks()
+        x = owner.winfo_rootx() + (owner.winfo_width() - self.winfo_reqwidth()) // 2
+        y = owner.winfo_rooty() + (owner.winfo_height() - self.winfo_reqheight()) // 2
+        self.geometry(f"+{x}+{max(32, y)}")
+        self.deiconify()
+        self.grab_set()
+
+    def _toggle(self):
+        self.enabled = not self.enabled
+        self._controls()
+
+    def _controls(self):
+        self.switch.render(self.enabled, True)
+        self.state_label.configure(text="已开启" if self.enabled else "已关闭")
+        state = "normal" if self.enabled else "disabled"
+        self.daily.configure(state=state)
+        self.startup_check.configure(state=state)
+        self.error.set("")
+
+    def _close(self):
+        self.destroy()
+        self.master.grab_set()
+
+    def _save(self):
+        settings = dict(self.master.schedule, enabled=self.enabled)
+        if self.enabled:
+            settings.update(time=self.time.get().strip(), startup=self.startup.get())
+        try:
+            settings = validate_schedule(settings)
+            self.master.on_schedule(settings)
+        except ValueError as exc:
+            self.error.set(str(exc))
+            return
+        except OSError:
+            self.error.set("保存失败，请检查配置文件夹的写入权限。")
+            return
+        self.master.schedule = settings
+        self.master.schedule_label.configure(text=_schedule_text(settings))
+        self.master.notice.set("自动更新设置已保存。")
+        self._close()
 
 
 class SubscriptionDialog(tk.Toplevel):
-    def __init__(self, owner, entries, imports, on_submit, *, catalog=None):
+    def __init__(self, owner, entries, imports, on_submit, *, catalog=None, schedule=None, on_schedule=None):
         super().__init__(owner)
         self.iconbitmap(str(ICON_PATH))
         self.title("管理订阅")
@@ -18,6 +120,8 @@ class SubscriptionDialog(tk.Toplevel):
         self.catalog = {}
         self.download_groups = []
         self.on_submit = on_submit
+        self.schedule = dict(schedule or DEFAULT_SCHEDULE)
+        self.on_schedule = on_schedule
         self.edit_id = None
         self.missing_file = ""
         self.pending = False
@@ -41,7 +145,14 @@ class SubscriptionDialog(tk.Toplevel):
         main.pack(fill="both", expand=True)
         main.columnconfigure(2, weight=1)
         main.rowconfigure(2, weight=1)
-        ttk.Label(main, text="管理订阅", style="Heading.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        header = ttk.Frame(main)
+        header.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Label(header, text="管理订阅", style="Heading.TLabel").pack(side="left")
+        self.schedule_button = ttk.Button(header, text="自动更新…", command=lambda: ScheduleDialog(self))
+        self.schedule_label = ttk.Label(header, text=_schedule_text(self.schedule), style="Muted.TLabel")
+        if on_schedule is not None:
+            self.schedule_button.pack(side="right")
+            self.schedule_label.pack(side="right", padx=10)
         ttk.Separator(main).grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 12))
         left = ttk.Frame(main)
         left.grid(row=2, column=0, sticky="nsew")
@@ -66,8 +177,12 @@ class SubscriptionDialog(tk.Toplevel):
         form = ttk.Frame(main)
         form.grid(row=2, column=2, sticky="nsew")
         form.columnconfigure(0, weight=1)
-        self.title_label = ttk.Label(form, textvariable=self.heading, style="Section.TLabel")
-        self.title_label.grid(row=0, column=0, sticky="w", pady=(0, 6))
+        section = ttk.Frame(form)
+        section.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.title_label = ttk.Label(section, textvariable=self.heading, style="Section.TLabel")
+        self.title_label.pack(side="left")
+        self.last_update = ttk.Label(section, style="Muted.TLabel")
+        self.last_update.pack(side="right", padx=(8, 0))
         sources = ttk.Frame(form)
         sources.grid(row=1, column=0, sticky="w")
         self.radios = []
@@ -142,6 +257,7 @@ class SubscriptionDialog(tk.Toplevel):
 
     def _fill(self, row):
         self.edit_id = row["id"] if row else None
+        self.last_update.configure(text=_last_success(row))
         self.heading.set("编辑订阅" if row else "添加订阅")
         self.name.set(row["name"] if row else "")
         kind = row["kind"] if row else "url"
@@ -162,7 +278,7 @@ class SubscriptionDialog(tk.Toplevel):
             self.address_entry.grid()
             self.show_url.grid()
             self.download_form.grid()
-            self.info.configure(text="粘贴 Clash / Mihomo 兼容的订阅链接。")
+            self.info.configure(text="支持 Clash / Mihomo 订阅链接。\n本机下载失败会用已有节点重试。")
         else:
             self.source_label.configure(text="本机 Clash Verge 订阅")
             self.address_entry.grid_remove()
@@ -179,7 +295,7 @@ class SubscriptionDialog(tk.Toplevel):
 
     def _controls(self):
         state = "disabled" if self.pending else "normal"
-        for widget in (self.add_button, self.save_button, self.items, self.name_entry,
+        for widget in (self.add_button, self.save_button, self.items, self.name_entry, self.schedule_button,
                        self.address_entry, self.show_url, *self.radios):
             widget.configure(state=state)
         self.verge_combo.configure(state="disabled" if self.pending else "readonly")
@@ -295,6 +411,17 @@ class SubscriptionDialog(tk.Toplevel):
             return
         self._submit(list(self.entries), self.edit_id, "正在更新已保存的订阅…",
                      (self.edit_id,), download=saved["kind"] == "url")
+
+    def auto_updated(self, entries, catalog):
+        # A background refresh only changes caches and timestamps. Leave the list
+        # selection and any unsaved edits in the form untouched.
+        self.entries = [dict(item) for item in entries]
+        changed = self._set_catalog(catalog)
+        row = next((item for item in self.entries if item["id"] == self.edit_id), None)
+        self.last_update.configure(text=_last_success(row))
+        self._controls()
+        if changed:
+            self.notice.set("原下载节点已移除，请重新选择下载方式。")
 
     def saved(self, entries, catalog, renames):
         self.pending = False

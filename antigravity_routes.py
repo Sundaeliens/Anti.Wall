@@ -12,6 +12,7 @@ from uuid import uuid4
 from antigravity_clients import CLIENT_NAMES, app_running
 from antigravity_node_core import DedicatedCore
 from antigravity_settings import atomic_write, configured_app_path, executable_path
+from antigravity_subscription_update import SubscriptionBatch
 
 
 CLIENT_PORTS = {"claude": 17898, "codex": 17899, "antigravity": 17897}
@@ -268,6 +269,10 @@ class ClientRoutes:
                 self.cores[client] = core
                 setup.pop_all()
             return
+        # Automatic updates leave active sockets on their original snapshot
+        # until the user explicitly applies a node or restarts the listener.
+        if core.profiles != self.profiles:
+            core.reload_profiles(self.profiles)
         core.choose(*choice)
         try:
             self.remember(client, choice)
@@ -315,10 +320,11 @@ class ClientRoutes:
             yield proxy.port
 
     def save_subscriptions(self, proposed, refresh_ids, download_via=None):
-        route = self._download_route(download_via) if download_via is not None else None
-        after = self.store.prepare(proposed, self.entries, refresh_ids=refresh_ids, proxy_route=route)
-        profiles = self.store.profiles(after)
-        catalog = self.catalog if profiles == self.profiles else self.read_catalog(profiles)
+        prepared = SubscriptionBatch(self).prepare(proposed, refresh_ids, download_via)
+        return self.apply_subscriptions(prepared)
+
+    def apply_subscriptions(self, prepared):
+        after, profiles, catalog = prepared.entries, prepared.profiles, prepared.catalog
         names = {entry["id"]: entry["name"] for entry in after}
         renames = {entry["name"]: names[entry["id"]] for entry in self.entries
                    if entry["id"] in names and names[entry["id"]] != entry["name"]}

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
-from time import perf_counter
+from time import perf_counter, time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -24,6 +24,7 @@ from antigravity_reconnect import AutoReconnect
 from antigravity_route_log import LOG_FILENAME, RouteJournal
 from antigravity_routes import CLIENT_PORTS, ClientRoutes, groups_for_node
 from antigravity_subscription_dialog import SubscriptionDialog
+from antigravity_subscription_update import SubscriptionBatch, UpdateSchedule, save_schedule
 from antigravity_system import DEFAULT_SETTINGS, SYSTEM_PORT, SystemProxy, ProxyConflict
 from antigravity_system_panel import SystemPanel, SystemOptions
 from antigravity_rules_dialog import RulesDialog
@@ -137,6 +138,9 @@ def serve(commands, events):
     journal.event(None, "Anti.Wall 启动", detail=APP_TITLE)
     stopping = Event()
     batch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="node-test")
+    downloads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subscription")
+    schedule = UpdateSchedule(store.data_dir, time())
+    job = probe = None
 
     def app_snapshot():
         apps = routes.apps
@@ -150,6 +154,24 @@ def serve(commands, events):
 
     def push_traffic():
         events.put(("traffic", traffic.snapshot(app_names)))
+
+    def new_batch():
+        return SubscriptionBatch(routes, system.choice(system.settings))
+
+    def publish_updates(work, results):
+        quotas, changed = work.publish(routes, results, system.choice(system.settings))
+        updated, kept = len(quotas), len(work.entries) - len(quotas)
+        notice = f"订阅自动更新完成，成功 {updated} 个"
+        if kept:
+            notice += f"，{kept} 个保留旧列表，详见连接日志"
+        journal.event(None, notice)
+        if quotas:
+            traffic.subscriptions(routes.entries, quotas)
+            push_traffic()
+            # A snapshot refreshes labels. Reloading live system/TUN configs
+            # here would also close connections on unrelated applications.
+            push_system()
+        events.put(("auto_updated", routes.entries, routes.catalog, routes.states(), {}, changed, notice))
 
     def sync_system():
         try:
@@ -232,8 +254,12 @@ def serve(commands, events):
                 system.log("启动时未开启系统代理 · " + type(exc).__name__)
         events.put(ready)
         push_system(notice)
-        if ready[0] == "ready":
+        catalog_loaded = ready[0] == "ready"
+        if catalog_loaded:
             traffic.subscriptions(routes.entries)
+        if schedule.error:
+            journal.event(None, schedule.error)
+            events.put(("reconnect_notice", schedule.error))
         while True:
             try:
                 update = system.poll()
@@ -264,6 +290,10 @@ def serve(commands, events):
             protection.poll(routes.cores, notify)
             if commands.empty():
                 poll_updates()
+                if job is None and catalog_loaded and schedule.take_due(time()) and routes.entries:
+                    work = new_batch()
+                    job = ("auto_done", work, downloads.submit(work.automatic))
+                    journal.event(None, "开始自动更新订阅")
             observed = (watch.alerts(tun_active=bool(system.tun)), frozenset(watch.connected), reconnect.progress())
             if observed != reported_routes:
                 reported_routes = observed
@@ -271,8 +301,16 @@ def serve(commands, events):
             if journal.last_error != reported_log_error:
                 reported_log_error = journal.last_error
                 events.put(("log_health", reported_log_error))
+            completed = None
             try:
-                command, data = commands.get(timeout=journal.seconds_to_poll())
+                timeout = journal.seconds_to_poll()
+                # The controller owns all live routes. Only publish a completed
+                # batch here, never prune files underneath an active node test.
+                if job and job[2].done() and (probe is None or probe.done()) and commands.empty():
+                    command, completed, future = job
+                    job, data = None, None
+                else:
+                    command, data = commands.get(timeout=min(timeout, 0.25) if job else timeout)
             except Empty:
                 exited = routes.reap()
                 if exited:
@@ -302,7 +340,12 @@ def serve(commands, events):
                 elif command in ("system_apply", "system_mode", "save_rules", "system_options"):
                     push_system(system.update(command, data), True)
                 elif command == "manage":
-                    events.put(("manager", routes.entries, store.imports()))
+                    events.put(("manager", routes.entries, store.imports(), schedule.settings, store.data_dir))
+                elif command == "schedule":
+                    schedule.reset(data, time())
+                    journal.event(None, "自动更新设置已保存")
+                    if job and job[0] == "auto_done" and not data["enabled"]:
+                        job[1].cancel.set()
                 elif command in ("add_app", "edit_app", "remove_app", "refresh_paths"):
                     selected = None
                     notice = "安装路径已保存，下次启动应用时生效。"
@@ -336,19 +379,34 @@ def serve(commands, events):
                         track_update(client)
                     events.put(("protection", protection.states(), "", command))
                 elif command == "save":
-                    proposed, refresh_ids, download_via = data
+                    # User edits take precedence over an unfinished automatic batch.
+                    if job:
+                        job[1].cancel.set()
+                    work = new_batch()
+                    job = ("save_done", work, downloads.submit(work.prepare, *data))
+                elif command == "auto_done":
+                    if not completed.cancel.is_set():
+                        try:
+                            publish_updates(completed, future.result())
+                        except Exception as exc:
+                            journal.event(None, "自动更新未完成", detail=type(exc).__name__)
+                            events.put(("reconnect_notice", "订阅自动更新未完成，请查看连接日志。"))
+                elif command == "save_done":
+                    command = "save"
+                    prepared = future.result()
                     previous = routes.states()
-                    renames = routes.save_subscriptions(proposed, refresh_ids, download_via=download_via)
+                    renames = routes.apply_subscriptions(prepared)
+                    catalog_loaded = True
                     for client, state in routes.states().items():
                         if previous[client]["enabled"]:
                             action = "订阅更新后路由生效" if state["enabled"] else "节点已移除，代理关闭"
                             journal.event(client, action, port=state["port"], choice=state["choice"] or previous[client]["choice"])
                     events.put(("saved", routes.entries, routes.catalog, routes.states(), renames))
-                    traffic.subscriptions(routes.entries, store.take_quotas())
+                    traffic.subscriptions(routes.entries, prepared.quotas)
                     push_traffic()
                     sync_system()
                 elif command == "probe":
-                    batch.submit(probe_batch, dict(routes.profiles), events, tuple(data), stopping)
+                    probe = batch.submit(probe_batch, dict(routes.profiles), events, tuple(data), stopping)
                 else:
                     detail = None
                     if command in ("apply", "enable"):
@@ -423,7 +481,9 @@ def serve(commands, events):
                 if command in ("enable", "disable", "apply", "save") and (system.core or system.tun):
                     sync_system()
             finally:
-                if command == "save":
+                if completed:
+                    for action, via in completed.messages:
+                        journal.event(None, action, choice=via)
                     try:
                         store.prune(routes.entries)
                     except OSError:
@@ -432,6 +492,8 @@ def serve(commands, events):
         events.put(("fatal", str(exc)))
     finally:
         stopping.set()
+        if job:
+            job[1].cancel.set()
         try:
             try:
                 system.disable_tun()
@@ -451,6 +513,7 @@ def serve(commands, events):
             routes.close()
         finally:
             try:
+                downloads.shutdown(wait=True, cancel_futures=True)
                 batch.shutdown(wait=True, cancel_futures=True)
                 traffic.close()
             finally:
@@ -1076,6 +1139,9 @@ class Picker:
     def submit_entries(self, entries, refresh_ids=(), download_via=None):
         self.send("save", (entries, tuple(refresh_ids), download_via), "正在验证订阅…")
 
+    def save_update_schedule(self, directory, settings):
+        self.commands.put(("schedule", save_schedule(directory, settings)))
+
     def send(self, command, data, message):
         if self.busy or self.stopped or self.closing:
             return
@@ -1185,8 +1251,11 @@ class Picker:
                 self.candidates["antigravity"] = (group, node)
             if group in groups:
                 self.group_combo.current(1 + groups.index(group))
-        if kind == "saved":
-            self.results.clear()
+        if kind in ("saved", "auto_updated"):
+            if kind == "saved":
+                self.results.clear()
+            else:
+                self.results = {key: value for key, value in self.results.items() if key[0] not in event[5]}
             for client, (group, node) in list(self.candidates.items()):
                 new_group = renames.get(group, group)
                 if node in self.catalog.get(new_group, ()):
@@ -1194,9 +1263,16 @@ class Picker:
                 else:
                     self.candidates.pop(client)
             if isinstance(self.dialog, SubscriptionDialog) and self.dialog.winfo_exists():
-                self.dialog.saved(entries, self.catalog, renames)
-        self.refresh_nodes(reveal=True)
+                if kind == "saved":
+                    self.dialog.saved(entries, self.catalog, renames)
+                elif not self.dialog.pending:
+                    self.dialog.auto_updated(entries, self.catalog)
+        self.refresh_nodes(reveal=kind != "auto_updated")
         self.update_progress()
+        if kind == "auto_updated":
+            if not self.busy and not self.route_notice:
+                self.status.set(event[-1])
+            return
         if len(entries) > len(groups):
             notice = "部分订阅缺少节点文件，可在订阅管理中更新。"
         self.status.set(notice or ("请在订阅管理中添加订阅。" if not groups else
@@ -1306,6 +1382,9 @@ class Picker:
 
     def handle(self, event):
         kind = event[0]
+        if kind == "auto_updated":
+            self.set_catalog(event)
+            return
         if kind == "traffic":
             self.traffic.render(event[1])
             return
@@ -1371,8 +1450,10 @@ class Picker:
             self.status.set(event[2])
         elif kind == "manager":
             if not self.hidden_to_tray:
+                directory = event[4]
                 self.dialog = SubscriptionDialog(self.root, event[1], event[2], self.submit_entries,
-                                                 catalog=self.catalog)
+                                                 catalog=self.catalog, schedule=event[3],
+                                                 on_schedule=lambda settings: self.save_update_schedule(directory, settings))
         elif kind == "protection":
             if not self.hidden_to_tray:
                 if event[3] == "protection" and not (isinstance(self.dialog, ProtectionDialog) and self.dialog.winfo_exists()):
