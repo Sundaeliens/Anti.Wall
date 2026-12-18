@@ -20,7 +20,7 @@ class NodeListOrderTests(unittest.TestCase):
         p.tree = ttk.Treeview(self.root, columns=("node", "state", "group", "delay"), show="headings")
         p.tree.pack(fill="both", expand=True)
         p._build_node_filters(ttk.Frame(self.root))
-        p._build_test_menu(ttk.Frame(self.root))
+        p._build_test_buttons(ttk.Frame(self.root))
         p.group_combo.configure(values=("all", "A", "B"))
         p.group_combo.current(0)
         p.client = "codex"
@@ -29,7 +29,10 @@ class NodeListOrderTests(unittest.TestCase):
         p.states = {"codex": {"enabled": False, "choice": ("A", "node-14")}}
         p.status = tk.StringVar(self.root)
         p.candidates, p.results, p.waiting = {}, {}, set()
-        p.controls = Mock(side_effect=p._mark_nodes)
+        p.system, p.observed_routes, p.pending_enable = {}, {}, None
+        for name in ("settings_button", "manage_button", "guard_button", "add_button", "rules_button",
+                     "apply", "system_panel", "app_list"):
+            setattr(p, name, Mock())
         p.progress = tk.StringVar(self.root)
         p.commands, p.events = Queue(), Queue()
         p.stopped = p.busy = p.closing = False
@@ -52,12 +55,17 @@ class NodeListOrderTests(unittest.TestCase):
         p.group_combo.event_generate("<<ComboboxSelected>>")
         self.assertFalse(p.rows)
         self.assertEqual(p.node_matches.get(), "没有匹配的节点")
-        p.request_test(all_nodes=True)
+        self.assertTrue(p.single_button.instate(["disabled"]))
+        self.assertTrue(p.all_button.instate(["disabled"]))
+        p.all_button.invoke()
         p.apply_node()
         self.assertTrue(p.commands.empty())
         p.clear_search.invoke()
         self.assertEqual(p.search_entry.get(), "")
         self.assertEqual(list(p.rows), [("其他", "东区01|Fast")])
+        self.assertEqual(p.all_button.cget("text"), "筛选测速")
+        p.all_button.invoke()
+        self.assertEqual(p.commands.get_nowait(), ("probe", [("其他", "东区01|Fast")]))
 
     def test_filter_hides_and_restores_candidate_without_applying(self):
         p = self.picker
@@ -77,19 +85,23 @@ class NodeListOrderTests(unittest.TestCase):
 
     def test_filtered_batch_keeps_its_targets_while_search_changes(self):
         p = self.picker
+        self.assertEqual(p.single_button.cget("text"), "测速")
+        self.assertEqual(p.all_button.cget("text"), "全部测速")
         p.node_query.set("node-0")
-        p._test_menu_items()
-        self.assertIn("筛选测速", p.test_menu.entrycget(1, "label"))
-        p.test_menu.invoke(1)
+        self.assertEqual(p.all_button.cget("text"), "筛选测速")
+        p.all_button.invoke()
         self.assertEqual(p.commands.get_nowait(), ("probe", [("A", "node-0"), ("B", "node-0")]))
         p.node_query.set("node-14")
+        self.assertTrue(p.single_button.instate(["disabled"]))
+        self.assertTrue(p.all_button.instate(["disabled"]))
         p.events.put(("latency", ("B", "node-0"), 17))
         p.events.put(("latency", ("A", "node-0"), 41))
         p.poll()
         self.assertFalse(p.waiting)
         p.search_entry.delete(0, "end")
-        p._test_menu_items()
-        self.assertIn("全部测速", p.test_menu.entrycget(1, "label"))
+        self.assertEqual(p.all_button.cget("text"), "全部测速")
+        self.assertTrue(p.single_button.instate(["!disabled"]))
+        self.assertTrue(p.all_button.instate(["!disabled"]))
         self.assertEqual(p.tree.set(p.rows["A", "node-0"], "delay"), "41 ms")
         self.assertEqual(p.tree.set(p.rows["B", "node-0"], "delay"), "17 ms")
         self.assertEqual(p.tree.set(p.rows["A", "node-14"], "delay"), "未测")
@@ -117,7 +129,7 @@ class NodeListOrderTests(unittest.TestCase):
         p.available_check.invoke()
         self.assertEqual(list(p.rows), [original[i] for i in (0, 12, 14, 20)])
         self.assertIsNone(p.selected_row())
-        self.assertEqual(p.node_matches.get(), "匹配 4 个节点")
+        self.assertEqual(p.node_matches.get(), "可用 4 个，批量测速共 21 个")
         p.node_query.set("node-0")
         p.group_combo.current(2)
         p.group_combo.event_generate("<<ComboboxSelected>>")
@@ -130,17 +142,27 @@ class NodeListOrderTests(unittest.TestCase):
         self.assertEqual(p.selected_row(), candidate)
         self.assertTrue(p.commands.empty())
 
-    def test_probe_menu_can_recover_an_empty_filter_and_update_in_order(self):
+    def test_available_only_keeps_hidden_nodes_in_batch_in_catalog_order(self):
+        p = self.picker
+        original = list(p.rows)
+        p.results = {original[0]: "失败", original[1]: 0, original[4]: "超时", original[-1]: 21}
+        p.available_check.invoke()
+        self.assertEqual(list(p.rows), [original[1], original[-1]])
+        self.assertEqual(p.all_button.cget("text"), "全部测速")
+        p.all_button.invoke()
+        self.assertEqual(p.commands.get_nowait(), ("probe", original))
+
+    def test_batch_can_recover_an_empty_filter_and_update_in_order(self):
         p = self.picker
         p.node_query.set("node-0")
         a, b = list(p.rows)
         p.results[a] = "超时"
         p.available_check.invoke()
         self.assertFalse(p.rows)
-        self.assertIn("补测", p.node_matches.get())
-        p._test_menu_items()
-        self.assertIn("补测", p.test_menu.entrycget(1, "label"))
-        p.test_menu.invoke(1)
+        self.assertIn("「筛选测速」补测", p.node_matches.get())
+        self.assertTrue(p.single_button.instate(["disabled"]))
+        self.assertTrue(p.all_button.instate(["!disabled"]))
+        p.all_button.invoke()
         self.assertEqual(p.commands.get_nowait(), ("probe", [a, b]))
         p.events.put(("latency", b, 12))
         p.poll()
@@ -150,15 +172,14 @@ class NodeListOrderTests(unittest.TestCase):
         self.assertEqual(list(p.rows), [a, b])
         p.tree.selection_set(p.rows[a])
         p.pick_result()
-        p._test_menu_items()
-        p.test_menu.invoke(0)
+        p.single_button.invoke()
         self.assertEqual(p.commands.get_nowait(), ("probe", [a]))
         self.assertEqual(list(p.rows), [a, b])
         p.events.put(("latency", a, "失败"))
         p.poll()
         self.assertEqual(list(p.rows), [b])
         self.assertIsNone(p.selected_row())
-        self.assertEqual(p.node_matches.get(), "匹配 1 个节点")
+        self.assertEqual(p.node_matches.get(), "可用 1 个，批量测速共 2 个")
         p.available_check.invoke()
         self.assertEqual(p.selected_row(), a)
 

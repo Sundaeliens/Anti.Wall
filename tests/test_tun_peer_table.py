@@ -26,7 +26,7 @@ def _row(pid, local, remote, state=5):
 
 @unittest.skipUnless(os.name == "nt", "Windows TCP table layout")
 class TunPeerTableTests(unittest.TestCase):
-    def peers(self, *rows):
+    def table(self, *rows):
         payload = bytes(wintypes.DWORD(len(rows))) + b"".join(bytes(row) for row in rows)
 
         def read_table(buffer, size_ptr, ordered, family, table_class, reserved):
@@ -40,9 +40,22 @@ class TunPeerTableTests(unittest.TestCase):
 
         tables = _WindowsTables.__new__(_WindowsTables)
         tables.tcp = read_table
+        return tables
+
+    def peers(self, *rows):
+        tables = self.table(*rows)
         peers = {}
         tables.connections({HELPER_PID}, {GUI_PID}, peers, local_endpoint=HELPER)
         return peers
+
+    def test_unfinished_attempt_is_visible_to_monitor_but_not_restart_recovery(self):
+        remote = (ipaddress.ip_address("8.8.8.8"), 443)
+        for state in (3, 5):
+            table = self.table(_row(HELPER_PID, HELPER, remote, state=state))
+            expected = {(HELPER_PID, *remote)}
+            self.assertEqual(table.connections({HELPER_PID}, local_endpoint=HELPER), expected)
+            self.assertEqual(table.connections({HELPER_PID}, local_endpoint=HELPER, established_only=True),
+                             expected if state == 5 else set())
 
     def test_exact_reverse_pair_ignores_unused_high_port_bits(self):
         client = _row(HELPER_PID, HELPER, GUI)

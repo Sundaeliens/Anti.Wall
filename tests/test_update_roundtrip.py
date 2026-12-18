@@ -1,6 +1,7 @@
 """Real Win32 window and process lifecycle, using only a uniquely named test app."""
 
 from contextlib import ExitStack
+from ipaddress import ip_address
 import os
 from pathlib import Path
 import subprocess
@@ -53,7 +54,7 @@ class Client {
     static int Main(string[] args) {
         if (args.Length != 1) return 1;
         if (args[0] == "--import") return Console.ReadLine() == "stop" ? 0 : 8;
-        if (args[0] != "--updated") {
+        if (args[0] != "--updated" && args[0] != "--test-unmarked") {
             return args[0] == "--proxy-server=" + Environment.GetEnvironmentVariable("HTTPS_PROXY")
                 && Console.ReadLine() == "stop" ? 0 : 2;
         }
@@ -95,7 +96,10 @@ class UpdateRoundtrip(unittest.TestCase):
     def test_startup_window_replaced_with_same_image_import_helper(self):
         self.run_roundtrip(splash=True)
 
-    def run_roundtrip(self, splash):
+    def test_unmarked_restart_with_brief_external_tcp(self):
+        self.run_roundtrip(splash=False, unmarked=True)
+
+    def run_roundtrip(self, splash, unmarked=False):
         compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         if not compiler.is_file():
             self.skipTest("Requires .NET Framework csc.exe")
@@ -146,7 +150,19 @@ class UpdateRoundtrip(unittest.TestCase):
                 helper = start([str(path), "--import"])
                 ready = path.with_suffix(".ready")
                 env["AW_TEST_READY_FILE"] = str(ready)
-            updated = start([str(path), "--updated"], env=env)
+            updated = start([str(path), "--test-unmarked" if unmarked else "--updated"], env=env)
+            if unmarked:
+                # Use the real window, image, command line, process tree and WM_CLOSE.
+                # Simulate just one TCP observation. No packet leaves this machine.
+                seen = []
+
+                def sample(pids, cores, peers, *, established_only):
+                    self.assertTrue(established_only)
+                    self.assertIn(updated.pid, pids)
+                    seen.append(updated.pid)
+                    return {(updated.pid, ip_address("8.8.8.8"), 443)} if len(seen) == 1 else set()
+
+                scope.enter_context(patch.object(worker._api, "connections", side_effect=sample))
             born = worker._api.born(int(updated._handle))
             clock = scope.enter_context(patch.object(reconnect, "_now"))
             close = scope.enter_context(patch.object(worker._api, "request_close", wraps=worker._api.request_close))
@@ -166,6 +182,10 @@ class UpdateRoundtrip(unittest.TestCase):
                 self.fail("Fixture window did not appear")
 
             window = wait_for_window()
+            if unmarked:
+                poll(3)
+                self.assertTrue(any("无更新标记" in msg for msg in events), events)
+                close.assert_not_called()
             if splash:
                 poll(4)
                 poll(7)

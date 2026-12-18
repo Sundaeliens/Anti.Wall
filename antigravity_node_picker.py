@@ -133,7 +133,6 @@ def serve(commands, events):
     app_names = dict(CLIENT_NAMES)
     reported_routes = {}
     protection = ClientProtection(store.data_dir, journal)
-    reconnect = AutoReconnect()
     reported_log_error = ""
     journal.event(None, "Anti.Wall 启动", detail=APP_TITLE)
     stopping = Event()
@@ -180,16 +179,26 @@ def serve(commands, events):
             notice = f"无法同步系统代理，请检查 Windows 代理设置。{exc}"
         push_system(notice)
 
-    def notify(client, message):
+    def notify(client, message, *, warning=False):
         journal.event(client, message, port=routes.ports[client], choice=routes.choice(client))
-        events.put(("reconnect_notice", f"{app_names[client]} · {message}"))
+        events.put(("reconnect_warning" if warning else "reconnect_notice", f"{app_names[client]} · {message}"))
+
+    reconnect = AutoReconnect(log=journal.event, warn=lambda c, msg: notify(c, msg, warning=True))
 
     def track_update(client):
         core = routes.cores.get(client)
         if client not in protection.auto or core is None:
             reconnect.forget(client)
         elif core.app and core.app.poll() is None:
-            reconnect.track(client, core.app, routes.app_path(client))
+            try:
+                path = routes.app_path(client)
+            except (OSError, ValueError):
+                path = None
+            if path:
+                reconnect.track(client, core.app, path)
+            else:
+                reconnect.forget(client)
+                notify(client, "自动接回无法确认安装路径，请检查设置。", warning=True)
 
     def launch(client):
         routes.launch(client)
@@ -437,6 +446,8 @@ def serve(commands, events):
                     elif command == "disable":
                         client = data
                         reconnect.forget(client)
+                        if client in protection.auto:
+                            detail = "已取消本次自动接回跟踪。下次请通过「启动」重新建立跟踪。"
                         try:
                             protection.bind(client, None)
                         finally:
@@ -450,6 +461,8 @@ def serve(commands, events):
                             protection.ensure(client, core.process if core else None)
                         process = launch(client)
                         action = f"启动客户端 PID={process.pid}"
+                        if client in CLIENT_NAMES and client not in protection.auto:
+                            detail = "自动接回未开启"
                         notice = "已请求通过专用代理启动。"
                     else:
                         raise ValueError(f"未知操作 {command}")
@@ -798,8 +811,8 @@ class ProtectionDialog(tk.Toplevel):
             ("防直连", "阻止受保护程序直连外网。退出 Anti.Wall 后，Windows 规则仍然生效。"),
             ("锁定节点", "需管理员授权。仅放行专用代理和已识别的本机通信。退出工具后仍拦截，需取消勾选并应用才能解除。"),
             ("共用组件", "按完整程序路径生效。Rider 等工具调用同一份 Codex 辅助程序也会受影响。新增版本后请按提示重新校验。"),
-            ("自动接回", "仅用于从 Anti.Wall 启动的会话。更新后丢失代理时，等窗口稳定再请求正常关闭，最多等 2 分钟。"
-                         "若提示保存或仍在托盘，请保存并完全退出应用。单开此项无法阻止临时走其他网络。"),
+            ("自动接回", "从本工具启动后，进程退出起 120 秒内观察重启。无更新标记但在专用端口外联网时也可能正常关窗并重启。"
+                         "请按提示保存工作。此项无法阻止接回前临时走其他网络。"),
         )):
             ttk.Label(hints, text=name).grid(row=row, column=0, sticky="nw", padx=(0, 14), pady=3)
             ttk.Label(hints, text=help_text, wraplength=table.winfo_reqwidth() - 105,
@@ -949,7 +962,7 @@ class Picker:
         self.tree.bind("<Return>", lambda event: self.apply_node())
         buttons = ttk.Frame(panel)
         buttons.grid(row=2, column=0, sticky="ew", pady=(9, 0))
-        self._build_test_menu(buttons)
+        self._build_test_buttons(buttons)
         self.apply = ttk.Button(buttons, text="应用节点", style="Primary.TButton", command=self.apply_node)
         self.apply.pack(side="right")
         ttk.Label(buttons, textvariable=self.node_matches, style="Muted.TLabel").pack(side="left", padx=6)
@@ -1036,25 +1049,13 @@ class Picker:
         self.search_entry.bind("<Escape>", self._clear_node_search)
         self.root.bind("<Control-f>", self._focus_node_search)
         self.node_marks = {}
-        self.hidden_nodes = []
+        self.batch_nodes = []
 
-    def _build_test_menu(self, parent):
-        self.test_button = ttk.Menubutton(parent, text="测延迟")
-        self.test_menu = tk.Menu(self.test_button, tearoff=False, postcommand=self._test_menu_items)
-        self.test_button.configure(menu=self.test_menu)
-        self.test_button.pack(side="left")
-
-    def _test_menu_items(self):
-        menu = self.test_menu
-        menu.delete(0, "end")
-        menu.add_command(label="测选中节点", command=self.request_test,
-                         state="normal" if self.selected_row() else "disabled")
-        if self.rows:
-            label = "筛选测速" if self.filtered else "全部测速"
-            menu.add_command(label=f"{label}（{len(self.rows)}）", command=lambda: self.request_test(True))
-        if self.hidden_nodes:
-            menu.add_command(label=f"补测未测及失败节点（{len(self.hidden_nodes)}）",
-                             command=lambda: self._probe_nodes(self.hidden_nodes))
+    def _build_test_buttons(self, parent):
+        self.single_button = ttk.Button(parent, text="测速", command=self.request_test)
+        self.all_button = ttk.Button(parent, text="全部测速", command=lambda: self.request_test(True))
+        self.single_button.pack(side="left")
+        self.all_button.pack(side="left", padx=6)
 
     def _focus_node_search(self, event=None):
         self.search_entry.focus_set()
@@ -1075,8 +1076,9 @@ class Picker:
         self.add_button.configure(state="normal" if available else "disabled")
         self.group_combo.configure(state="readonly" if available and self.catalog else "disabled")
         self.apply.configure(state="normal" if available and selected else "disabled")
-        can_test = available and not self.waiting and (self.rows or self.hidden_nodes)
-        self.test_button.configure(state="normal" if can_test else "disabled")
+        can_test = available and not self.waiting
+        self.single_button.configure(state="normal" if can_test and selected else "disabled")
+        self.all_button.configure(state="normal" if can_test and self.batch_nodes else "disabled")
         self._mark_nodes()
         self.node_heading.set("系统代理与 TUN 共用节点" if self.client == "system" else
                               f"为 {self.apps[self.client]['name']} 选择节点")
@@ -1263,7 +1265,7 @@ class Picker:
         self.rows = {}
         self.row_choices = {}
         self.node_marks = {}
-        self.hidden_nodes = []
+        self.batch_nodes = []
         only_available = self.available_only.get()
         for group, nodes in self.catalog.items():
             if filter_group is not None and group != filter_group:
@@ -1276,18 +1278,23 @@ class Picker:
                     if not all(term in name for term in remaining):
                         continue
                 choice = (group, node)
+                # Availability affects display only. A batch can recover hidden nodes.
+                self.batch_nodes.append(choice)
                 if only_available and not isinstance(self.results.get(choice), int):
-                    self.hidden_nodes.append(choice)
                     continue
                 row = self.tree.insert("", "end", values=(node, "", group, self.delay_text(choice)),
                                        tags=self.delay_tags(choice))
                 self.rows[choice] = row
                 self.row_choices[row] = choice
-        self.filtered = bool(terms) or filter_group is not None or only_available
+        filtered = bool(terms) or filter_group is not None
+        label = "筛选测速" if filtered else "全部测速"
+        self.all_button.configure(text=label)
         match_text = f"匹配 {len(self.rows)} 个节点" if self.rows else "没有匹配的节点"
-        if not self.rows and self.hidden_nodes:
-            match_text = "正在检测可用节点…" if self.waiting else "暂无可用节点，可在「测延迟」中补测"
-        self.node_matches.set(match_text if self.filtered else "")
+        if not self.rows and self.batch_nodes:
+            match_text = "正在检测可用节点…" if self.waiting else f"暂无可用节点，可点击「{label}」补测"
+        elif len(self.rows) < len(self.batch_nodes):
+            match_text = f"可用 {len(self.rows)} 个，批量测速共 {len(self.batch_nodes)} 个"
+        self.node_matches.set(match_text if filtered or only_available else "")
         self.tree.yview_moveto(0 if reveal else position)
         if candidate and tuple(candidate) in self.rows:
             row = self.rows[tuple(candidate)]
@@ -1376,11 +1383,10 @@ class Picker:
 
     def request_test(self, all_nodes=False):
         if all_nodes:
-            self._probe_nodes(list(self.rows))
-        elif choice := self.selected_row():
-            self._probe_nodes([choice])
-
-    def _probe_nodes(self, choices):
+            choices = self.batch_nodes
+        else:
+            choice = self.selected_row()
+            choices = [choice] if choice else []
         if not choices or self.waiting or self.busy or self.stopped or self.closing:
             return
         self.test_total = len(choices)
@@ -1505,8 +1511,14 @@ class Picker:
                 self.status.set("未接管，原 Windows 代理设置保持不变。")
                 self.controls()
             return
-        if kind == "reconnect_notice":
+        if kind in ("reconnect_notice", "reconnect_warning"):
             self.status.set(event[1])
+            if kind == "reconnect_warning" and not self.closing:
+                if self.hidden_to_tray:
+                    if self.tray and self.tray.warn("Anti.Wall · 自动接回", event[1]):
+                        return
+                    self.restore_window()
+                messagebox.showwarning("Anti.Wall · 自动接回", event[1], parent=self.root)
             return
         if kind == "observed_routes":
             self.observed_routes = event[1]

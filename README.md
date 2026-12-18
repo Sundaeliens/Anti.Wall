@@ -6,7 +6,7 @@ Windows x64 应用代理管理工具。每个应用可使用独立端口和节�
 
 主程序使用 Python 和 Tkinter。打包脚本调用 Windows 的 .NET Framework 4.x 编译器构建防直连组件和可选的 TUN 服务，再用 PyInstaller 生成 EXE。
 
-1. 使用带 Tkinter 的 64 位 Python 3.12。v1.3.2 构建时使用 Python 3.12.16、PyInstaller 6.22.3。
+1. 使用带 Tkinter 的 64 位 Python 3.12。v1.3.3 构建时使用 Python 3.12.16、PyInstaller 6.22.3。
 2. 从配套的无配置发布包中取出整个 core 目录，放到仓库根目录下的「Antigravity便携版」中。也可以将环境变量 ANTIWALL_CORE_DIR 指向包含 mihomo.exe、geosite.dat 和 Country.mmdb 的目录。
 3. 在仓库根目录运行下面的 PowerShell 命令。
 

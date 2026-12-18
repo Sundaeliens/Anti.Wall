@@ -18,6 +18,11 @@ _CLASH_IMAGES = {"verge-mihomo.exe", "verge-mihomo-alpha.exe", "mihomo.exe", "cl
                  "clash-meta.exe", "clash-win64.exe"}
 
 
+def _public_tcp(address):
+    return (address.is_global and not address.is_multicast
+            and not (address.version == 6 and address.is_site_local))
+
+
 class RouteAlert(NamedTuple):
     text: str
     check_only: bool = False
@@ -154,9 +159,10 @@ class _WindowsTables:
         finally:
             self.close(handle)
 
-    def connections(self, pids, proxy_pids=(), peer_pids=None, *, local_endpoint=None):
+    def connections(self, pids, proxy_pids=(), peer_pids=None, *, local_endpoint=None, established_only=False):
         result = set()
         local_clients, local_proxies = {}, {}
+        states = (5,) if established_only else (3, 5)  # ESTABLISHED, optionally SYN_SENT
         for version, family, row_type in ((4, socket.AF_INET, _Tcp4), (6, socket.AF_INET6, _Tcp6)):
             if local_endpoint is not None and version != local_endpoint[0].version:
                 continue
@@ -179,7 +185,7 @@ class _WindowsTables:
                 raise ValueError("Incomplete TCP table")
             for index in range(count):
                 row = row_type.from_buffer(buffer, offset + index * stride)
-                if row.state not in (3, 5) or (row.pid not in pids and row.pid not in proxy_pids):
+                if row.state not in states or (row.pid not in pids and row.pid not in proxy_pids):
                     continue
                 address = ipaddress.ip_address(bytes(row.remote))
                 if address.version == 6:
@@ -413,8 +419,7 @@ class ConnectionWatch:
                     if other_proxies.setdefault(client, label) != label:
                         other_proxies[client] = "多个本地代理"
             else:
-                public = (address.is_global and not address.is_multicast
-                          and not (address.version == 6 and address.is_site_local))
+                public = _public_tcp(address)
                 if public and active:
                     public_tcp.add(client)
             expected_port = proxy_port if active else None

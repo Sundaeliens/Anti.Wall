@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes as w
+from ipaddress import ip_address
 import os
 from pathlib import Path
 import subprocess
@@ -264,6 +265,66 @@ class RecoveryTests(unittest.TestCase):
         self.api.request_close.assert_not_called()
         self.assertIn("无法确认", self.handlers.notify.call_args.args[1])
 
+    def test_unmarked_restart_rechecks_proxy_before_sending_close(self):
+        target = _Replacement(42, self.target.born, 7, False, "公网 TCP")
+        restored = _Replacement(42, self.target.born, 7, True)
+        self.api.replacement.side_effect = [target, target, restored, restored]
+        self.api.adopt.return_value = _Launch(_Adopted(42, 10, self.api), Path(sys.executable), ("new",))
+        self.stable_window()
+        self.poll()
+        self.api.request_close.assert_not_called()
+        self.api.adopt.assert_called_once()
+        self.handlers.launch.assert_not_called()
+        self.assertIn("无更新标记", self.handlers.notify.call_args_list[0].args[1])
+        self.worker.forget("antigravity")
+
+    def test_late_first_connection_still_allows_a_stable_window(self):
+        self.api.replacement.return_value = _Replacement(42, self.target.born, 7, False, "公网 TCP")
+        self.now.return_value = self.target.born + 50 * _SECOND
+        self.poll()
+        self.api.request_close.assert_not_called()
+        self.now.return_value += 2 * _SECOND
+        self.poll()
+        self.api.request_close.assert_called_once()
+
+    def test_preparation_cannot_extend_120_second_observation(self):
+        self.api.replacement.return_value = _Replacement(42, self.target.born, 7, False, "公网 TCP")
+        self.now.return_value = self.target.born + 115 * _SECOND
+        self.poll()
+        self.now.return_value += 2 * _SECOND
+        self.handlers.prepare.side_effect = lambda _: setattr(self.now, "return_value", 221 * _SECOND)
+        self.poll()
+        self.handlers.prepare.assert_called_once()
+        self.api.request_close.assert_not_called()
+
+    def test_ambiguous_processes_warn_only_once_and_never_close(self):
+        def ambiguous(client, tracked, route):
+            tracked.pending_reason = "同一安装位置有多个候选主进程"
+
+        self.api.replacement.side_effect = ambiguous
+        self.worker._log = self.handlers.log
+        self.worker._warn = self.handlers.warn
+        self.poll()
+        self.assertEqual(self.worker.progress()["antigravity"], "等待确认主进程")
+        for seconds in (5, 12, 23, 41, 43):
+            self.now.return_value = self.target.born + seconds * _SECOND
+            self.poll()
+        self.assertEqual(sum("多个候选" in c.args[1] for c in self.handlers.log.call_args_list), 1)
+        self.handlers.warn.assert_called_once()
+        self.assertIn("多个候选", self.handlers.warn.call_args.args[1])
+        self.api.request_close.assert_not_called()
+        self.handlers.launch.assert_not_called()
+
+    def test_unverifiable_initial_launch_reports_failure_without_private_details(self):
+        self.worker.forget("antigravity")
+        self.worker._warn = self.handlers.warn
+        self.api.image.side_effect = OSError("private path")
+        self.worker.track("antigravity", self.old, sys.executable)
+        self.assertFalse(self.worker._tracked)
+        self.handlers.warn.assert_called_once()
+        self.assertIn("无法启动自动接回", self.handlers.warn.call_args.args[1])
+        self.assertNotIn("private", self.handlers.warn.call_args.args[1])
+
 
 class ReplacementTests(unittest.TestCase):
     def setUp(self):
@@ -278,6 +339,7 @@ class ReplacementTests(unittest.TestCase):
         self.api.matches_image.return_value = True
         self.api.image.return_value = self.image
         self.api.arguments.return_value = []
+        self.api.connections.return_value = set()
         self.api.main_window.return_value = 81
 
     def inspect(self):
@@ -294,13 +356,51 @@ class ReplacementTests(unittest.TestCase):
         self.api.arguments.return_value = ["--type=renderer"]
         self.assertIsNone(self.inspect())
 
-    def test_manual_restart_needs_update_evidence_and_unique_window_process(self):
+    def test_restart_needs_update_or_network_evidence_and_unique_process(self):
         self.tracked.fingerprint = _fingerprint(self.image)
+        self.assertIsNone(self.inspect())
+        self.assertIn("未见更新标记", self.tracked.pending_reason)
+        self.api.connections.return_value = {(21, ip_address("192.168.1.2"), 443),
+                                             (20, ip_address("127.0.0.1"), 7897)}
         self.assertIsNone(self.inspect())
         self.api.arguments.return_value = ["--updated"]
         self.assertEqual(self.inspect(), _Replacement(20, 110, 81, False))
         self.api.processes.return_value[30] = (14, "Antigravity.exe")
         self.assertIsNone(self.inspect())
+        self.assertIn("多个候选", self.tracked.pending_reason)
+
+    def test_unmarked_restart_remembers_short_public_request_only_for_same_client(self):
+        self.tracked.fingerprint = _fingerprint(self.image)
+        for addr in ("8.8.8.8", "2606:4700:4700::1111"):
+            self.api.connections.return_value = {(21, ip_address(addr), 443)}
+            self.tracked.candidate = self.inspect()
+            self.assertEqual(self.tracked.candidate.outside, "公网 TCP")
+            self.api.connections.return_value = set()
+            self.assertEqual(self.inspect(), self.tracked.candidate)
+            self.tracked.candidate = _Replacement(20, 109, 81, False, "公网 TCP")
+            self.assertIsNone(self.inspect())
+
+    def test_unmarked_restart_other_verified_proxy_and_dedicated_peer_priority(self):
+        self.tracked.fingerprint = _fingerprint(self.image)
+        self.api.processes.return_value[80] = (0, "mihomo.exe")
+
+        def clash(owners, cores, peers, *, established_only):
+            self.assertTrue(established_only)
+            self.assertEqual(set(owners), {20, 21})
+            self.assertEqual(cores, {80, 12})
+            peers[21, ip_address("127.0.0.1"), 7897] = 80
+            return set(peers)
+
+        self.api.connections.side_effect = clash
+        self.assertEqual(self.inspect().outside, "其他本地代理")
+
+        def both(owners, cores, peers, *, established_only):
+            clash(owners, cores, peers, established_only=established_only)
+            peers[20, ip_address("127.0.0.1"), 17897] = 12
+            return set(peers)
+
+        self.api.connections.side_effect = both
+        self.assertTrue(self.inspect().proxied)
 
     def test_arg_or_matching_specific_core_connection_from_child(self):
         self.api.arguments.return_value = ["--proxy-server=http://127.0.0.1:17897"]
@@ -308,7 +408,7 @@ class ReplacementTests(unittest.TestCase):
         self.api.connections.assert_not_called()
         self.api.arguments.return_value = ["--proxy-server=http://127.0.0.1:178970"]
 
-        def observed(owners, cores, peers):
+        def observed(owners, cores, peers, *, established_only):
             self.assertIn(21, owners)
             self.assertEqual(cores, {12})
             peers[21, "127.0.0.1", 17897] = 12

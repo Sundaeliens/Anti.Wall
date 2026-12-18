@@ -9,7 +9,8 @@ from pathlib import Path
 import time
 
 from antigravity_clients import ClientStillRunning, _GUI_NAMES
-from antigravity_connection_watch import _WindowsTables, _bind, _owners, _store_alias
+from antigravity_connection_watch import (_CLASH_IMAGES, _WindowsTables, _bind, _owners,
+                                           _public_tcp, _store_alias)
 from antigravity_guard_targets import _standalone_root
 
 
@@ -21,6 +22,7 @@ _WINDOW_LIMIT = 40 * _SECOND
 _EXIT_REMINDER = 20 * _SECOND
 _EXIT_LIMIT = 120 * _SECOND
 _HELPER_GRACE = 12 * _SECOND
+_IDLE_RESTART = "未见更新标记或专用端口外连接"
 
 
 def _now():
@@ -55,6 +57,8 @@ class _Replacement:
     born: int
     window: int
     proxied: bool
+    # Without an update marker, require evidence from this process tree.
+    outside: str = ""
 
 
 @dataclass
@@ -64,10 +68,13 @@ class _Launch:
     fingerprint: tuple
     exited: int = 0
     candidate: _Replacement = None
+    window_deadline: int = 0
     stable_since: int = 0
     close_sent: int = 0
     reminded: bool = False
     retry_until: int = 0
+    pending_reason: str = ""
+    ambiguous_since: int = 0
 
 
 @dataclass
@@ -185,6 +192,7 @@ class _Windows(_WindowsTables):
         family = _store_alias(client, path)
         rows = self.processes()
         candidates = []
+        tracked.pending_reason = ""
         with ExitStack() as handles:
             for pid, (_, name) in rows.items():
                 if name.lower() not in _GUI_NAMES[client] or pid == tracked.process.pid:
@@ -208,22 +216,40 @@ class _Windows(_WindowsTables):
                     continue  # Chromium helper, not a desktop window.
                 if client == "antigravity" and any(arg == "--import" or arg.startswith("--import=") for arg in args):
                     continue  # Antigravity also runs its Node worker under the desktop EXE.
-                if (_fingerprint(self.image(handle)) == tracked.fingerprint
-                        and not {"--updated", "--squirrel-firstrun"}.intersection(args)):
-                    continue  # A normal exit and manual relaunch is not an update.
-                candidates.append((pid, born, _proxy_argument(args, port)))
+                updated = (_fingerprint(self.image(handle)) != tracked.fingerprint
+                           or bool({"--updated", "--squirrel-firstrun"}.intersection(args)))
+                candidates.append((pid, born, _proxy_argument(args, port), updated))
             if len(candidates) != 1:
+                if candidates:
+                    tracked.pending_reason = "同一安装位置有多个候选主进程"
                 return None
-            pid, born, proxied = candidates[0]
+            pid, born, proxied, updated = candidates[0]
+            outside = ""
             if not proxied:
                 pids = _owners(rows, {pid: (client, born)}, lambda p: self.pin(p, handles))
                 if pid not in pids:
+                    tracked.pending_reason = "无法核实新进程的创建时间"
                     return None
                 peers = {}
-                self.connections(pids, {core_pid}, peers)
-                proxied = any(remote == port and peer == core_pid
-                              for (_, _, remote), peer in peers.items())
-            return _Replacement(pid, born, self.main_window(pid), proxied)
+                proxies = {p for p, (_, name) in rows.items()
+                           if name.lower() in _CLASH_IMAGES or name.lower() == "antiwall.core.exe"}
+                sockets = self.connections(pids, proxies | {core_pid}, peers, established_only=True)
+                proxied = any(str(address) == "127.0.0.1" and remote == port and peer == core_pid
+                              for (_, address, remote), peer in peers.items())
+                if not updated and not proxied:
+                    # A brief request during startup can end before the Hub is stable.
+                    # Carry it only for this same process, and prefer a recovered proxy.
+                    previous = tracked.candidate
+                    if previous and (previous.pid, previous.born) == (pid, born):
+                        outside = previous.outside
+                    if not outside and any(peer != core_pid and peer in proxies for peer in peers.values()):
+                        outside = "其他本地代理"
+                    if not outside and any(_public_tcp(address) for _, address, _ in sockets):
+                        outside = "公网 TCP"
+                    if not outside:
+                        tracked.pending_reason = _IDLE_RESTART
+                        return None
+            return _Replacement(pid, born, self.main_window(pid), proxied, outside)
 
     def request_close(self, target):
         with ExitStack() as handles:
@@ -244,10 +270,16 @@ class _Windows(_WindowsTables):
 class AutoReconnect:
     """Called by the proxy worker. No waits or process termination in the polling loop."""
 
-    def __init__(self):
+    def __init__(self, *, log=None, warn=None):
         self._api = None
         self._tracked = {}
         self._last_close = {}
+        self._log = log or (lambda client, message: None)
+        self._warn = warn
+
+    def _stop(self, client, notify, reason):
+        self.forget(client)
+        (self._warn or notify)(client, reason)
 
     def forget(self, client):
         tracked = self._tracked.pop(client, None)
@@ -261,6 +293,8 @@ class AutoReconnect:
                 states[client] = "等待后台退出"
             elif tracked.close_sent:
                 states[client] = "请完全退出应用" if tracked.reminded else "等待应用退出"
+            elif tracked.ambiguous_since:
+                states[client] = "等待确认主进程"
             elif tracked.candidate:
                 states[client] = "等待窗口就绪"
         return states
@@ -275,21 +309,25 @@ class AutoReconnect:
             if self._api is None:
                 self._api = _Windows()
             signature = _fingerprint(self._api.image(int(process._handle)))
-        except (AttributeError, OSError, ValueError):
+        except (AttributeError, OSError, ValueError) as exc:
+            (self._warn or self._log)(client, f"无法启动自动接回跟踪（{type(exc).__name__}），请检查安装路径。")
             return  # Unverifiable launch. Never affect a successful manual start.
         self._tracked[client] = _Launch(process, Path(path), signature)
+        self._log(client, f"自动接回已跟踪 PID={process.pid}")
 
     def poll(self, active, prepare, launch, notify):
         for client, tracked in list(self._tracked.items()):
             route = active.get(client)
             try:
-                if not route or (route[0] and not _same_install(client, tracked.path, Path(route[0]))):
+                if not route:
+                    self._log(client, "自动接回已停止，专用代理未运行或选项已关闭。")
                     self.forget(client)
+                elif route[0] and not _same_install(client, tracked.path, Path(route[0])):
+                    self._stop(client, notify, "安装路径变化，已停止自动接回。请检查客户端后手动启动。")
                 elif tracked.process.poll() is not None:
                     self._recover(client, tracked, route, prepare, launch, notify)
             except Exception as exc:
-                self.forget(client)
-                notify(client, f"自动接回失败（{type(exc).__name__}），请检查防护并手动启动。")
+                self._stop(client, notify, f"自动接回失败（{type(exc).__name__}），请检查防护并手动启动。")
 
     def _recover(self, client, tracked, route, prepare, launch, notify):
         api = self._api
@@ -299,41 +337,61 @@ class AutoReconnect:
             return
         if not tracked.exited:
             tracked.exited = api.exit_time(tracked.process)
+            self._log(client, f"原进程 PID={tracked.process.pid} 已退出，自动接回将观察 120 秒。")
         if not tracked.exited <= now <= tracked.exited + _UPDATE_WINDOW:
-            self.forget(client)
+            if tracked.pending_reason or tracked.candidate:
+                reason = tracked.pending_reason or "主窗口未稳定"
+                self._stop(client, notify, f"自动接回观察期结束，{reason}。请核对专用代理连接。")
+            else:
+                self._log(client, "自动接回观察期结束，未发现新主进程。")
+                self.forget(client)
             return
         if tracked.candidate and api.gone(tracked.candidate):
             # We never sent WM_CLOSE. Do not undo a user's own exit.
             self.forget(client)
             notify(client, "更新窗口已自行退出，自动接回已停止。")
             return
-        if not route[0]:
-            tracked.stable_since = 0
-            return  # Installer may temporarily remove the executable or alias.
-        target = api.replacement(client, tracked, route)
+        previous_reason = tracked.pending_reason
+        if route[0]:
+            target = api.replacement(client, tracked, route)
+        else:
+            tracked.pending_reason = "安装期间暂时找不到客户端路径"
+            target = None
         if not target:
             tracked.stable_since = 0
+            reason = tracked.pending_reason
+            if reason and previous_reason != reason:
+                self._log(client, f"自动接回等待中，{reason}。")
+            if route[0] and reason and reason != _IDLE_RESTART:
+                tracked.ambiguous_since = tracked.ambiguous_since or now
+                if now - tracked.ambiguous_since >= _WINDOW_LIMIT:
+                    self._stop(client, notify, f"{reason}，未自动关窗。请保存工作并完全退出后手动启动。")
+            else:
+                tracked.ambiguous_since = 0
             return
+        tracked.ambiguous_since = 0
         if target.proxied:
             self._adopt(client, target, route, prepare, notify)
             return
         if now - self._last_close.get(client, -_UPDATE_WINDOW) < _UPDATE_WINDOW:
-            self.forget(client)
-            notify(client, "短时间内再次检测到更新重启，已停止自动接回，请手动检查。")
+            self._stop(client, notify, "短时间内再次检测到重启，已停止自动接回，请手动检查。")
             return
-        if now > target.born + _WINDOW_LIMIT:
-            self.forget(client)
-            notify(client, "无法确认单一可关闭的更新窗口，请保存工作并完全退出后手动启动。")
+        if not tracked.candidate:
+            # An unmarked client may be idle for a while before its first request.
+            start = now if target.outside else target.born
+            tracked.window_deadline = min(start + _WINDOW_LIMIT, tracked.exited + _UPDATE_WINDOW)
+        if now > tracked.window_deadline:
+            self._stop(client, notify, "无法确认单一可关闭的主窗口，请保存工作并完全退出后手动启动。")
             return
         # The first Antigravity window may still be loading or be replaced by
         # the actual Hub. Require the same usable HWND across separate polls.
         previous = tracked.candidate
         if previous and (target.pid, target.born) != (previous.pid, previous.born):
-            self.forget(client)
-            notify(client, "更新期间主进程再次变化，已停止自动关窗，请检查客户端。")
+            self._stop(client, notify, "重启期间主进程再次变化，已停止自动关窗，请检查客户端。")
             return
         if not previous:
-            notify(client, f"检测到更新后缺少专用代理 PID={target.pid}，等待主窗口稳定。")
+            reason = f"无更新标记，观察到{target.outside}" if target.outside else "检测到更新"
+            notify(client, f"{reason}，新进程 PID={target.pid} 未接入专用代理，等待主窗口稳定。")
         tracked.candidate = target
         if not target.window or (client == "antigravity" and now - target.born < _ANTIGRAVITY_STARTUP):
             tracked.stable_since = 0
@@ -345,12 +403,11 @@ class AutoReconnect:
             return
         # Protection setup can take time. Verify the identical new instance,
         # its routing and its window again immediately before asking it to exit.
-        if api.replacement(client, tracked, route) != target or _now() > target.born + _WINDOW_LIMIT:
+        if api.replacement(client, tracked, route) != target or _now() > tracked.window_deadline:
             tracked.stable_since = 0
             return
         if not api.request_close(target):
-            self.forget(client)
-            notify(client, "更新窗口未接受关闭请求，请完全退出后手动启动。")
+            self._stop(client, notify, "无法发送正常关闭请求，请完全退出后手动启动。")
             return
         self._last_close[client] = tracked.close_sent = _now()
         notify(client, f"已请求正常关闭更新窗口 PID={target.pid}，等待退出后自动接回。")
@@ -361,15 +418,14 @@ class AutoReconnect:
         replacement = self._api.adopt(target, Path(route[0]))
         self.forget(client)
         self._tracked[client] = replacement
-        notify(client, "更新后的客户端已带专用代理参数或已连接专用端口，无需重启。")
+        notify(client, f"新进程 PID={target.pid} 已带专用代理参数或已连接专用端口，无需重启。")
 
     def _wait_for_exit(self, client, tracked, route, prepare, launch, notify, now):
         # Post WM_CLOSE only once. A dialog, a tray setting, or a user declining
         # to close must not cause repeated close requests or forced termination.
         elapsed = now - tracked.close_sent
         if elapsed > _EXIT_LIMIT or (tracked.retry_until and now > tracked.retry_until):
-            self.forget(client)
-            notify(client, "自动接回等待超时。请保存工作、完全退出客户端，再点「启动」。")
+            self._stop(client, notify, "自动接回等待超时。请保存工作、完全退出客户端，再点「启动」。")
             return
         if not self._api.gone(tracked.candidate):
             if route[0]:

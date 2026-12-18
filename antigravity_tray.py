@@ -137,6 +137,14 @@ class TrayIcon:
         self._version4 = self._added and bool(_notify(4, data))  # NIM_SETVERSION
         return self._added
 
+    def warn(self, title, message):
+        if not self.ensure_visible():
+            return False
+        # Send NIF_INFO separately, so restoring the tray icon cannot replay it.
+        data = _NotifyIcon(size=ct.sizeof(_NotifyIcon), hwnd=self.hwnd, id=ICON_ID,
+                           flags=0x10, info_title=title[:63], info=message[:255], info_flags=2)
+        return bool(_notify(1, ct.byref(data)))
+
     def _readd(self, attempt=0):
         self._retry = None
         if not self.hwnd or self.ensure_visible():
@@ -158,7 +166,7 @@ class TrayIcon:
         if message == WM_TRAY:
             event = lparam & 0xffff
             # NIN_SELECT/NIN_KEYSELECT also support keyboard activation.
-            if event in (0x0202, 0x0400, 0x0401):
+            if event in (0x0202, 0x0400, 0x0401, 0x0405):  # Includes NIN_BALLOONUSERCLICK.
                 self._enqueue("restore")
             elif event == (0x007B if self._version4 else 0x0205):
                 self._enqueue("menu", wparam)

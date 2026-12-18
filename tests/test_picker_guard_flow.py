@@ -10,6 +10,24 @@ from antigravity_subscriptions import SubscriptionStore
 
 
 class PickerGuardTests(unittest.TestCase):
+    @patch("antigravity_node_picker.messagebox.showwarning")
+    def test_reconnect_failure_uses_dialog_or_tray_but_not_both(self, warning):
+        picker = Mock(closing=False, hidden_to_tray=False)
+        Picker.handle(picker, ("reconnect_notice", "等待主窗口稳定"))
+        warning.assert_not_called()
+        Picker.handle(picker, ("reconnect_warning", "无法确认主窗口"))
+        warning.assert_called_once_with("Anti.Wall · 自动接回", "无法确认主窗口", parent=picker.root)
+        picker.hidden_to_tray = True
+        picker.tray.warn.return_value = True
+        Picker.handle(picker, ("reconnect_warning", "存在多个候选"))
+        picker.tray.warn.assert_called_once_with("Anti.Wall · 自动接回", "存在多个候选")
+        picker.restore_window.assert_not_called()
+        warning.assert_called_once()
+        picker.tray.warn.return_value = False
+        Picker.handle(picker, ("reconnect_warning", "托盘不可用"))
+        picker.restore_window.assert_called_once()
+        self.assertEqual(warning.call_count, 2)
+
     def test_custom_app_commands_publish_persisted_rows_and_reject_duplicates(self):
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / "config"
