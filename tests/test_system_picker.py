@@ -1,6 +1,7 @@
 """End-to-end picker command tests. Loopback traffic and synthetic LAN settings."""
 
 from contextlib import closing, ExitStack
+from datetime import date
 import http.client
 import json
 import os
@@ -9,10 +10,12 @@ from queue import Queue
 import sys
 import tempfile
 from threading import Thread
+from time import monotonic, sleep
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 if os.name == "nt":
+    from antigravity_domains import history_path, read_day
     from antigravity_node_picker import serve
     from antigravity_node_core import _available_port
     from antigravity_subscriptions import SubscriptionStore
@@ -94,6 +97,29 @@ class SystemPickerTests(TestCase):
                 adapter.write.assert_not_called()
                 self.assertTrue(action("system_enable", (None, True))["enabled"])
                 self.assertEqual(adapter.read().server, f"127.0.0.1:{port}")
+                # Hold a tunnel open through the local marker until the actual
+                # kernel snapshot passes through the controller into SQLite.
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as tunnel:
+                    tunnel.set_tunnel("monitor.test", 443)
+                    tunnel.connect()
+                    deadline = monotonic() + 4
+                    while monotonic() < deadline:
+                        matches = [row for row in read_day(history_path(root), date.today().isoformat())
+                                   if row["host"] == "monitor.test"]
+                        if matches:
+                            break
+                        sleep(.05)
+                    self.assertEqual(len(matches), 1)
+                    self.assertEqual(matches[0]["source"], "系统代理")
+                    self.assertIn("local / system", matches[0]["route"])
+                action("domain_rule", ("monitor.test", "codex"))
+                self.assertEqual(probe("monitor.test"), "first")
+                commands.put(("domain_enable", False))
+                self.assertFalse(receive("domain_enabled")[1])
+                receive("domain_done")
+                commands.put(("domain_clear", None))
+                receive("domain_done")
+                self.assertEqual(read_day(history_path(root), date.today().isoformat()), [])
                 self.assertEqual(probe("unmatched.test"), "system")
                 self.assertEqual(probe("api.app.test"), "first")
                 commands.put(("apply", ("codex", ("local", "second"))))

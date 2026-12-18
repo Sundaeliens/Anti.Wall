@@ -1,9 +1,10 @@
-"""Sample Windows TCP routes of launched clients and installed clients with an active port."""
+"""Sample Windows TCP routes and public peers of selected desktop clients."""
 
 from collections import defaultdict, deque
 from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes as w
+from functools import cache
 import ipaddress
 import os
 from pathlib import Path
@@ -214,7 +215,29 @@ class _WindowsTables:
         return result
 
 
-def _owners(rows, seeds, identity):
+def _installations(rows, paths, launched, identity, matches_image):
+    candidates = defaultdict(list)
+    for client, value in paths.items():
+        if not value:
+            continue
+        path = Path(value)
+        family = _store_alias(client, path)
+        names = _GUI_NAMES[client] if family else {path.name.lower()}
+        for name in names:
+            candidates[name].append((client, path, family))
+    if not candidates:
+        return
+    for pid, (_, name) in rows.items():
+        if pid in launched:
+            continue
+        for client, path, family in candidates.get(name.lower(), ()):
+            born = identity(pid)
+            if born is not None and matches_image(pid, client, path, family):
+                yield pid, (client, born)
+                break
+
+
+def _owners(rows, seeds, identity, previous=None):
     """Attribute only while an observed parent/child identity still matches its creation time."""
     children = defaultdict(list)
     for pid, (parent, _) in rows.items():
@@ -232,6 +255,12 @@ def _owners(rows, seeds, identity):
             if born is not None and born >= parent_born:
                 owners[pid] = (client, born)
                 pending.append(pid)
+    # A surviving helper may lose its parent between polls. Prefer a newly
+    # verified application's tree over the helper's previous attribution.
+    if previous:
+        retained = {pid: owner for pid, owner in previous.items() if pid in rows and pid not in owners}
+        if retained:
+            return _owners(rows, {**retained, **owners}, identity)
     return owners
 
 
@@ -241,6 +270,10 @@ class ConnectionWatch:
         self._roots = {}
         self._known = {}
         self._seen = set()
+        self._monitor_paths = {}
+        self._monitor_known = {}
+        self._public_seen = set()
+        self.monitor_error = ""
         self._error = ""
         self._next_poll = 0.0
         self.other_proxies = {}
@@ -274,8 +307,17 @@ class ConnectionWatch:
             self._roots[client] = popen
             self._next_poll = 0.0
 
-    def poll(self, journal, ports, *, active_paths=None, core_pids=None, choices=None):
+    def poll(self, journal, ports, *, active_paths=None, core_pids=None, choices=None,
+             monitor_paths=None, on_public=None):
         now = time.monotonic()
+        paths = monitor_paths if on_public is not None and monitor_paths else {}
+        if paths != self._monitor_paths:
+            unchanged = {c for c in paths if c in self._monitor_paths and paths[c] == self._monitor_paths[c]}
+            self._monitor_known = {pid: owner for pid, owner in self._monitor_known.items() if owner[0] in unchanged}
+            self._public_seen = {key for key in self._public_seen if key[0] in unchanged}
+            self._monitor_paths = dict(paths)
+            self.monitor_error = ""
+            self._next_poll = 0
         active = ports if active_paths is None else active_paths.keys() & ports.keys()
         listeners = {c: (ports[c], (core_pids or {}).get(c), (choices or {}).get(c)) for c in active}
         if listeners != self._listeners:
@@ -288,14 +330,19 @@ class ConnectionWatch:
         self.connected.intersection_update(active)
         self.public_tcp.intersection_update(active)
         self.other_proxies = {c: value for c, value in self.other_proxies.items() if c in active}
-        if (not active_paths and not self._known and not self._roots) or now < self._next_poll:
+        check_routes = bool(active_paths or self._known or self._roots)
+        if (not check_routes and not paths) or now < self._next_poll:
             return
         self._next_poll = now + 3
         try:
             if self._api is None:
                 self._api = _WindowsTables()
-            self._sample(journal, ports, active_paths, core_pids)
+            self._sample(journal, ports, active_paths, core_pids, on_public)
         except Exception as exc:
+            if paths:
+                self.monitor_error = "进程 TCP 采样失败，公网记录可能不全。"
+            if not check_routes:
+                return
             self._sampling_failed = True
             self.other_proxies.clear()
             self.public_tcp.clear()
@@ -306,12 +353,15 @@ class ConnectionWatch:
             if self._error != error and journal.event(None, "进程 TCP 采样失败", detail=error):
                 self._error = error
         else:
+            self.monitor_error = ""
+            if not check_routes:
+                return
             self._sampling_failed = False
             self._last_connected.update(dict.fromkeys(self.connected, time.time()))
             if self._error and journal.event(None, "进程 TCP 采样恢复"):
                 self._error = ""
 
-    def _sample(self, journal, ports, active_paths, core_pids):
+    def _sample(self, journal, ports, active_paths, core_pids, on_public):
         api = self._api
         rows = api.processes()
         seeds = {}
@@ -336,36 +386,23 @@ class ConnectionWatch:
                     created[pid] = api.pin(pid, handles)
                 return created[pid]
 
-            candidates = defaultdict(list)
-            for client, value in (active_paths or {}).items():
-                if not value or client not in ports:
-                    continue
-                path = Path(value)
-                family = _store_alias(client, path)
-                names = _GUI_NAMES[client] if family else {path.name.lower()}
-                for name in names:
-                    candidates[name].append((client, path, family))
-            installations = {}
-            for pid, (_, name) in rows.items():
-                if pid in seeds:
-                    continue
-                for client, path, family in candidates.get(name.lower(), ()):
-                    born = identity(pid)
-                    if born is not None and api.matches_image(pid, client, path, family):
-                        seeds[pid] = (client, born)
-                        if self._known.get(pid) != seeds[pid]:
-                            installations[pid] = seeds[pid]
-                        break
-            owners = _owners(rows, seeds, identity)
-            # A surviving helper may lose its parent between polls. Prefer a newly
-            # verified application's tree over the helper's previous attribution.
-            retained = {pid: owner for pid, owner in self._known.items()
-                        if pid not in owners and pid in rows and owner[0] in ports and
+            # Use the same pinned processes and image checks for both views. A
+            # nested monitor-only app must not change the existing route owner.
+            matches = cache(api.matches_image)
+            paths = {c: path for c, path in (active_paths or {}).items() if c in ports}
+            installations = dict(_installations(rows, paths, seeds, identity, matches))
+            retained = {pid: owner for pid, owner in self._known.items() if owner[0] in ports and
                         (active_paths is None or owner[0] in active_paths or owner[0] in self._roots)}
-            if retained:
-                owners = _owners(rows, {**retained, **owners}, identity)
+            owners = _owners(rows, seeds | installations, identity, retained)
+            monitored = {}
+            if self._monitor_paths:
+                roots = {pid: owner for pid, owner in seeds.items() if owner[0] in self._monitor_paths}
+                roots.update(_installations(rows, self._monitor_paths, seeds, identity, matches))
+                monitored = _owners(rows, roots, identity, self._monitor_known)
             discovered = {}
             for pid, (client, born) in installations.items():
+                if self._known.get(pid) == (client, born):
+                    continue
                 parent = owners.get(rows[pid][0])
                 if parent and parent[0] == client and parent[1] <= born:
                     continue
@@ -376,7 +413,9 @@ class ConnectionWatch:
             expected_pids = core_pids or {}
             proxy_pids.update(expected_pids.values())
             peer_pids = {}
-            sockets = api.connections(owners, proxy_pids, peer_pids) if owners else ()
+            pids = owners | monitored
+            sockets = api.connections(pids, proxy_pids, peer_pids) if pids else ()
+        self._monitor_known = monitored
         previous_clients = {client for client, _ in self._known.values()}
         self._known = owners
         for client, pid in exited.items():
@@ -387,10 +426,23 @@ class ConnectionWatch:
         for client, (_, pid) in discovered.items():
             journal.event(client, "检测到独立启动的客户端进程", detail=f"PID={pid}；已按安装路径恢复监测")
         current = set()
+        observed = set()
         other_proxies = {}
         public_tcp = set()
         connected = set()
         for pid, address, port in sorted(sockets, key=lambda s: (s[0], str(s[1]), s[2])):
+            if pid in monitored and _public_tcp(address):
+                client, born = monitored[pid]
+                endpoint = (client, born, pid, address, port)
+                observed.add(endpoint)
+                if endpoint not in self._public_seen:
+                    try:
+                        on_public(client, str(address), port, Path(rows[pid][1]).name, pid)
+                    except Exception:
+                        # Domain reporting cannot invalidate a successful route sample.
+                        pass
+            if pid not in owners:
+                continue
             client, born = owners[pid]
             proxy_port = ports.get(client)
             peer = peer_pids.get((pid, address, port))
@@ -449,3 +501,4 @@ class ConnectionWatch:
         self.public_tcp = public_tcp
         self.connected = connected
         self._seen = current
+        self._public_seen = observed

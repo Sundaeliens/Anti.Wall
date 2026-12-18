@@ -22,6 +22,7 @@ import time
 from urllib.parse import quote, urlencode
 
 from antigravity_clients import CLIENT_NAMES, launch_client
+from antigravity_route_log import connection_host
 from antigravity_settings import configured_app_path, config_dir
 
 
@@ -399,18 +400,18 @@ class DedicatedCore:
                     hop = f"{groups[key]} / {node}" if key in groups else node
                 chain.append(hop)
             if chain:
-                host = meta.get("host") or meta.get("destinationIP")
+                host = connection_host(meta.get("host"), meta.get("sniffHost"), meta.get("destinationIP"))
                 snapshots[row["id"]] = (host, meta.get("destinationPort"), chain)
+            # A domain can follow an app's node from any browser. Only
+            # process matches identify an app, even if counters are absent.
+            if row["chains"] and str(row.get("rule")).lower().startswith("process"):
+                target = row["chains"][-1]
+                if isinstance(target, str) and target in self._process_selectors:
+                    owners[row["id"]] = self._process_selectors[target]
             if provider and "DIRECT" not in row["chains"] and "REJECT" not in row["chains"]:
                 up, down = _byte_count(row.get("upload")), _byte_count(row.get("download"))
                 if up is not None and down is not None:
                     counters[row["id"]] = [provider, up, down]
-                    # A domain can follow an app's node from any browser. Only
-                    # process matches identify an app on a shared listener.
-                    if self._process_selectors and str(row.get("rule")).lower().startswith("process"):
-                        target = row["chains"][-1]
-                        if isinstance(target, str) and target in self._process_selectors:
-                            owners[row["id"]] = self._process_selectors[target]
         # Kernel totals include short-lived connections and, for shared
         # listeners, direct traffic. Only known proxy chains identify a plan.
         self.traffic_sample = dict(up=_byte_count(payload.get("uploadTotal")),

@@ -17,6 +17,8 @@ from antigravity_settings import (config_dir, default_app_path, initialize_confi
                                   save_app_paths, stored_app_paths)
 from antigravity_clients import CLIENT_NAMES
 from antigravity_connection_watch import ConnectionWatch
+from antigravity_domains import DomainMonitor, history_path
+from antigravity_domain_view import DomainView
 from antigravity_firewall import close_guard_checks, warm_guard_checks
 from antigravity_guard import ClientProtection
 from antigravity_log_view import LogView
@@ -131,6 +133,9 @@ def serve(commands, events):
     watch = ConnectionWatch()
     watch_paths = {}
     app_names = dict(CLIENT_NAMES)
+    monitor_paths = {}
+    domains = DomainMonitor(store.data_dir, app_names, lambda msg: events.put(("domain_health", msg)))
+    journal.on_connection = domains.connection
     reported_routes = {}
     protection = ClientProtection(store.data_dir, journal)
     reported_log_error = ""
@@ -143,6 +148,8 @@ def serve(commands, events):
 
     def app_snapshot():
         apps = routes.apps
+        monitor_paths.clear()
+        monitor_paths.update((key, app["path"]) for key, app in apps.items() if app.get("path"))
         app_names.clear()
         app_names.update((client, app["name"]) for client, app in apps.items())
         journal.set_app_names(dict(app_names, system="系统代理", tun="TUN 虚拟网卡"))
@@ -262,6 +269,7 @@ def serve(commands, events):
                 notice = f"系统代理未开启。{exc}"
                 system.log("启动时未开启系统代理 · " + type(exc).__name__)
         events.put(ready)
+        events.put(("domain_enabled", domains.enabled))
         push_system(notice)
         catalog_loaded = ready[0] == "ready"
         if catalog_loaded:
@@ -295,8 +303,12 @@ def serve(commands, events):
             core_pids = {client: core.process.pid for client, core in routes.cores.items() if core.process}
             if system.core and system.core.process:
                 core_pids["system"] = system.core.process.pid
+            domains.tun_active = bool(system.tun)
             watch.poll(journal, routes.ports, active_paths=watch_paths, core_pids=core_pids,
-                       choices={c: routes.choice(c) for c in routes.cores})
+                       choices={c: routes.choice(c) for c in routes.cores},
+                       monitor_paths=(monitor_paths | watch_paths) if domains.enabled else None,
+                       on_public=domains.public)
+            domains.flush(watch.monitor_error)
             protection.poll(routes.cores, notify)
             if commands.empty():
                 poll_updates()
@@ -336,6 +348,15 @@ def serve(commands, events):
                 if command == "refresh_traffic":
                     traffic.refresh()
                     push_traffic()
+                elif command == "domain_enable":
+                    domains.set_enabled(data)
+                    events.put(("domain_enabled", domains.enabled))
+                    events.put(("domain_done", "已恢复记录。" if data else "已暂停域名记录，普通连接日志仍按原设置运行。"))
+                elif command == "domain_clear":
+                    domains.clear().add_done_callback(lambda future: events.put((
+                        "domain_done", "清空失败，请检查目录权限。" if future.exception() else "已清空域名记录。")))
+                elif command == "domain_rule":
+                    push_system(system.add_domain_rule(*data), True)
                 elif command == "system_enable":
                     choice, takeover = data
                     system.enable(choice=choice, takeover=takeover)
@@ -527,6 +548,7 @@ def serve(commands, events):
             routes.close()
         finally:
             try:
+                domains.close()
                 downloads.shutdown(wait=True, cancel_futures=True)
                 batch.shutdown(wait=True, cancel_futures=True)
                 traffic.close()
@@ -889,6 +911,8 @@ class Picker:
         self.observed_routes = {}
         self.route_notice = ""
         self.log_view = None
+        self.domain_error = ""
+        self.domain_enabled = True
         self.stopped = False
         self.closing = False
         root.title(APP_TITLE)
@@ -913,6 +937,8 @@ class Picker:
         self.log_error = ""
         self.log_button = ttk.Button(header, text="连接日志", command=self.open_log)
         self.log_button.pack(side="right", padx=(0, 7))
+        self.domain_button = ttk.Button(header, text="域名监控", command=self.open_domains)
+        self.domain_button.pack(side="right", padx=(0, 7))
         self.guard_button = ttk.Button(header, text="防直连", command=self.show_protection)
         self.guard_button.pack(side="right", padx=(0, 7))
         self.rules_button = ttk.Button(header, text="规则管理", command=self.show_rules)
@@ -1073,6 +1099,7 @@ class Picker:
         self.settings_button.configure(state="normal" if not (self.closing or self.busy) else "disabled")
         self.manage_button.configure(state="normal" if available and not self.waiting else "disabled")
         self.guard_button.configure(state="normal" if available else "disabled")
+        self.domain_button.configure(state="normal" if available else "disabled")
         self.add_button.configure(state="normal" if available else "disabled")
         self.group_combo.configure(state="readonly" if available and self.catalog else "disabled")
         self.apply.configure(state="normal" if available and selected else "disabled")
@@ -1141,6 +1168,13 @@ class Picker:
         self.system["tun_pending"] = True
         self.send("tun_enable", choice, "正在检查路由并连接 TUN 服务…" if service_mode else
                   "正在检查路由并申请 TUN 的管理员权限…")
+
+    def open_domains(self):
+        if self.dialog and self.dialog.winfo_exists():
+            self.dialog.lift()
+        elif not (self.busy or self.closing or self.stopped):
+            self.dialog = DomainView(self.root, history_path(config_dir()), self.apps, self.system,
+                                     self.send, self.domain_enabled, self.domain_error)
 
     def open_log(self):
         path = config_dir() / "logs" / LOG_FILENAME
@@ -1481,6 +1515,21 @@ class Picker:
 
     def handle(self, event):
         kind = event[0]
+        if kind == "domain_enabled":
+            self.domain_enabled = event[1]
+            return
+        if kind == "domain_health":
+            self.domain_error = event[1]
+            if isinstance(self.dialog, DomainView) and self.dialog.winfo_exists():
+                self.dialog.health.set(event[1])
+            return
+        if kind == "domain_done" or (kind == "failed" and event[1] in ("domain_enable", "domain_clear", "domain_rule")):
+            self.busy = False
+            if isinstance(self.dialog, DomainView) and self.dialog.winfo_exists():
+                self.dialog.finish(self.system, self.domain_enabled, event[-1])
+            self.status.set(event[-1])
+            self.controls()
+            return
         if kind == "auto_updated":
             self.set_catalog(event)
             return
@@ -1493,6 +1542,8 @@ class Picker:
                 self.busy = False
                 if isinstance(self.dialog, RulesDialog) and self.dialog.winfo_exists():
                     self.dialog.destroy()
+                elif isinstance(self.dialog, DomainView) and self.dialog.winfo_exists():
+                    self.dialog.finish(self.system, self.domain_enabled, message)
                 elif (isinstance(self.dialog, SettingsDialog) and self.dialog.winfo_exists()
                       and self.dialog.pending == "system_options"):
                     self.dialog.finish_save()

@@ -58,6 +58,18 @@ def validate_rules(rules, apps):
     return result
 
 
+def matching_rule(host, rules):
+    """The first enabled configured domain match, independently of actual routing."""
+    disabled = None
+    for rule in rules:
+        domain = rule["domain"]
+        if host == domain or (rule["kind"] == "suffix" and host.endswith("." + domain)):
+            if rule.get("enabled", True):
+                return rule
+            disabled = disabled or rule
+    return disabled
+
+
 def validate_settings(settings):
     if not isinstance(settings, dict) or settings.get("mode", "rule") not in MODES:
         raise ValueError("系统代理模式无效。")
@@ -303,6 +315,22 @@ class SystemProxy:
         if not choice or choice[1] not in self.routes.catalog.get(choice[0], ()):
             raise ValueError("请选择有效的系统代理节点。")
         return dict(self.settings, choice=self.routes.reference(choice))
+
+    def add_domain_rule(self, host, client):
+        host = normalize_domain(host)
+        apps = self.routes.apps
+        if client not in apps:
+            raise ValueError("请选择应用列表中的目标应用。")
+        raw = _load(self.rules_file, [])
+        if validate_rules(raw, apps) != self.rules:
+            raise ValueError("规则文件已在外部修改，请重启 Anti.Wall 载入最新规则。")
+        if any(row.keys() - known.keys() for row, known in zip(raw, self.rules)):
+            raise ValueError("规则文件含有未识别的字段，为避免丢失内容，未保存新规则。")
+        if matching_rule(host, self.rules):
+            raise ValueError("该域名已有匹配规则，请在「规则管理」中查看或修改。")
+        position = next((i for i, rule in enumerate(self.rules) if rule["target"] not in apps), len(self.rules))
+        rule = dict(domain=host, kind="exact", target=client)
+        return self.update("save_rules", self.rules[:position] + [rule] + self.rules[position:])
 
     def update(self, command, value):
         if self.error:
