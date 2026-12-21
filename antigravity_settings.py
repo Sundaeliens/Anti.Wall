@@ -125,7 +125,12 @@ def stored_app_paths():
 
 
 def configured_app_path(client="antigravity"):
-    return _app_path(stored_app_paths()[client], client)
+    value = stored_app_paths()[client]
+    path = _app_path(value, client)
+    if value.strip():
+        from antigravity_guard_targets import current_entry
+        return current_entry(client, path)
+    return path
 
 
 def save_app_paths(values):

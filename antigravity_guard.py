@@ -6,11 +6,13 @@ from time import monotonic
 
 from antigravity_clients import CLIENT_NAMES
 from antigravity_firewall import NodeLock, clear_guard, guard_matches, sync_guard
-from antigravity_guard_targets import guard_targets, installed_helpers
+from antigravity_guard_targets import guard_targets, installed_helpers, package_changed, same_install
 from antigravity_settings import atomic_write, configured_app_path
 
 
 _PATH_CHECK_SECONDS = 15
+_LOCK_CHECK_SECONDS = 2
+_INSTALL_TIMEOUT = 120
 
 
 class ClientProtection:
@@ -20,6 +22,7 @@ class ClientProtection:
         self.status = {}
         self.locks = {}
         self._path_checks = {}
+        self._install_deadlines = {}
         self.auto = set()
         for client in CLIENT_NAMES:
             try:
@@ -113,6 +116,7 @@ class ClientProtection:
 
     def _stop(self, client):
         self._path_checks.pop(client, None)
+        self._install_deadlines.pop(client, None)
         lock = self.locks.pop(client, None)
         if lock is not None:
             lock.close()
@@ -136,10 +140,58 @@ class ClientProtection:
             self._stop(client)
             self.failed(client, "节点锁未确认，请重试" if locked else "防直连校验失败", exc)
             raise
-        self._path_checks[client] = (monotonic() + _PATH_CHECK_SECONDS, paths)
+        self._remember_paths(client, paths)
         self.status[client] = ("节点锁已校验" if process else "已锁定，待开代理") if locked else f"上次校验 {len(paths)} 个程序"
         names = "、".join(sorted({path.name for path in paths}))
         self.journal.event(client, "节点锁已校验" if locked else "防直连规则已校验", detail=f"程序数={len(paths)}；{names}")
+
+    def _remember_paths(self, client, paths):
+        self._install_deadlines.pop(client, None)
+        interval = _LOCK_CHECK_SECONDS if client in self.locks else _PATH_CHECK_SECONDS
+        self._path_checks[client] = (monotonic() + interval, paths)
+
+    def previous_binding(self, client):
+        pending = self._install_deadlines.get(client)
+        return pending[1] if pending else self.locks[client].bound
+
+    def renew(self, client, process, *, recheck=False):
+        """Only renew an existing, authorized lock. Never elevate from a background poll."""
+        lock = self.locks.get(client)
+        if lock is None or not lock.healthy():
+            raise RuntimeError("节点锁助手不可用。")
+        try:
+            paths = tuple(guard_targets(client, configured_app_path(client)))
+            if not paths or package_changed(client, paths[0]):
+                raise ValueError("桌面包正在更新。")
+        except (OSError, ValueError):
+            # Installers can remove the main EXE, alias or language server briefly.
+            # Keep the deny policy and withdraw the port during this interval.
+            if lock.bound is not None:
+                self.bind(client, None)
+            now = monotonic()
+            if client not in self._install_deadlines:
+                self._install_deadlines[client] = (now + _INSTALL_TIMEOUT, process)
+                self.status[client] = "等待安装完成，暂停放行"
+                self.journal.event(client, "安装文件暂不可用，已暂停放行并等待重新校验")
+            if now >= self._install_deadlines[client][0]:
+                raise RuntimeError("更新后无法确认受保护程序。") from None
+            self._path_checks[client] = (now + _LOCK_CHECK_SECONDS, lock.paths)
+            return False
+        if not same_install(client, lock.paths[0], paths[0]):
+            raise RuntimeError("无法确认是同一安装，未自动切换防护。")
+        if lock.paths != paths or recheck:
+            lock.refresh(paths, process)
+            self.journal.event(client, "更新后已自动校验防直连规则", detail=f"程序数={len(paths)}，保留原节点锁")
+        else:
+            lock.bind(process)
+        self._remember_paths(client, paths)
+        self.status[client] = "节点锁已校验" if process else "已锁定，待开代理"
+        return True
+
+    def isolate(self, client):
+        """Drop the dynamic grants only. The persistent WFP blocks must remain."""
+        self._stop(client)
+        self.status[client] = "已停止放行，待校验"
 
     def bind(self, client, process):
         lock = self.locks.get(client)
@@ -153,7 +205,7 @@ class ClientProtection:
                 self.failed(client, "节点锁未确认，请重试", exc)
                 raise
 
-    def poll(self, cores, notify):
+    def poll(self, cores, notify, *, refresh=None, failed=None):
         for client, lock in list(self.locks.items()):
             if client not in cores and lock.bound is not None:
                 try:
@@ -165,25 +217,35 @@ class ClientProtection:
                 continue
             self._stop(client)
             self.status[client] = "节点锁异常，待校验"
-            notify(client, "节点锁未能确认端口，已停止临时放行。请在防直连窗口重新校验。")
+            (failed or notify)(client, "节点锁未能确认端口，已停止临时放行。请在防直连窗口重新校验。")
 
-        # Use the already verified installation, never launch PowerShell or
-        # elevate on a timer. A path change needs one explicit recheck.
+        # A normal path-only guard still needs explicit authorization. A live
+        # lock has an already authorized helper that can rotate its own paths.
         now = monotonic()
         for client, (deadline, paths) in list(self._path_checks.items()):
             if now < deadline:
                 continue
             main = paths[0]
             try:
-                if not main.is_file() or main.resolve(strict=True) != main:
+                if client in self._install_deadlines:
+                    reason = "等待安装完成"
+                elif not main.is_file() or main.resolve(strict=True) != main or package_changed(client, main):
                     reason = "原程序路径已失效"
                 elif set(installed_helpers(client, main)).difference(paths):
                     reason = "新增辅助程序未受保护"
                 else:
-                    self._path_checks[client] = (now + _PATH_CHECK_SECONDS, paths)
+                    self._remember_paths(client, paths)
                     continue
             except (OSError, ValueError, RuntimeError):
                 reason = "程序路径检查失败"
+            if client in self.locks and refresh is not None:
+                try:
+                    refresh(client)
+                except Exception as exc:
+                    self.isolate(client)
+                    self.failed(client, "更新后防直连校验失败", exc)
+                    (failed or notify)(client, "防护刷新失败，已停止放行，请重新校验。")
+                continue
             del self._path_checks[client]
             self.status[client] = reason + "，待校验"
             notify(client, reason + "。请在防直连窗口点「应用 / 校验」，成功后保存任务并重启客户端。")

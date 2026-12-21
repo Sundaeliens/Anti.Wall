@@ -4,11 +4,12 @@ from contextlib import ExitStack
 from ipaddress import ip_address
 import os
 from pathlib import Path
+from queue import Queue
 import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import uuid
 
 import antigravity_clients as clients
@@ -99,7 +100,10 @@ class UpdateRoundtrip(unittest.TestCase):
     def test_unmarked_restart_with_brief_external_tcp(self):
         self.run_roundtrip(splash=False, unmarked=True)
 
-    def run_roundtrip(self, splash, unmarked=False):
+    def test_guarded_update_with_real_window_and_simulated_policy(self):
+        self.run_roundtrip(splash=True, guarded=True)
+
+    def run_roundtrip(self, splash, unmarked=False, guarded=False):
         compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         if not compiler.is_file():
             self.skipTest("Requires .NET Framework csc.exe")
@@ -127,7 +131,22 @@ class UpdateRoundtrip(unittest.TestCase):
                 return child
 
             scope.enter_context(patch.object(clients.subprocess, "Popen", side_effect=start))
-            worker = reconnect.AutoReconnect()
+            gate = None
+            if guarded:
+                # Keep the real desktop and proxy argument lifecycle but never
+                # install a blocker or touch the user's current listeners.
+                core = Mock(port=port)
+                core.process.poll.return_value = None
+                core._owns_listener.return_value = True
+                core.selected.return_value = ("provider", "original")
+                routes = Mock(cores={key: core}, ports={key: port})
+                routes.choice.return_value = core.selected.return_value
+                routes.reference.side_effect = lambda choice: choice
+                policy = Mock(auto={key}, locks={key: Mock(paths=(path,))})
+                policy.options.return_value = {"locked": True}
+                policy.renew.return_value = True
+                gate = reconnect.RecoveryGate(routes, policy, Queue())
+            worker = reconnect.AutoReconnect(gate=gate)
             launched, checks, events = [], [], []
             route = {key: (path, port, os.getpid())}
 
@@ -207,7 +226,14 @@ class UpdateRoundtrip(unittest.TestCase):
             close.assert_called_once()
             target = close.call_args.args[0]
             self.assertEqual((target.pid, target.window), (updated.pid, window))
-            self.assertEqual(checks, [key, key])
+            if guarded:
+                self.assertEqual(checks, [])
+                self.assertEqual(policy.bind.call_args_list, [call(key, None), call(key, core.process)])
+                self.assertEqual(policy.renew.call_args_list, [call(key, None, recheck=True)] * 2)
+                self.assertFalse(gate.pins)
+                policy.ensure.assert_not_called()
+            else:
+                self.assertEqual(checks, [key, key])
             self.assertTrue(any("已请求正常关闭" in msg for msg in events), events)
             self.assertIn("重新启动", events[-1])
             if splash:

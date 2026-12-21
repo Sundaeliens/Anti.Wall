@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PROBE = r"""
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -22,6 +24,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 
 class Probe {
     const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -92,6 +95,44 @@ class Probe {
         }
     }
 
+    static void CheckStore(string client, string path, string suffix) {
+        var method=typeof(AntiWallGuard).GetMethod("BlockTargets", BindingFlags.Static|BindingFlags.NonPublic);
+        var blocks=(string[])method.Invoke(null,new object[]{client,path,new[]{path}});
+        Require(blocks[0]==path,"missing exact image");
+        if(suffix=="-") {
+            Require(blocks.Length==1,"cross-installation filter");
+            return;
+        }
+        Type group=Nested("Group");
+        object target=Activator.CreateInstance(group,IntPtr.Zero,client,Sid);
+        group.GetField("Locked",Hidden).SetValue(target,true);
+        var conditions=group.GetMethod("TargetConditions",Hidden);
+        string prefix="@store:"+suffix;
+        Require(blocks.Skip(1).All(p=>p.StartsWith(prefix,StringComparison.Ordinal)),"foreign publisher");
+        Require(blocks.Contains(prefix+client+".exe"),"no main executable");
+        if(client=="codex") Require(blocks.Contains(prefix+"chatgpt.exe") &&
+              blocks.Contains(prefix+@"resources\codex.exe"), "codex close-over");
+        else Require(blocks.Contains(prefix+@"resources\claude-ssh-proxy.exe"),"claude close-over");
+        using(var arena=(IDisposable)Activator.CreateInstance(Nested("Arena"),true)) {
+            foreach(string item in blocks.Skip(1)) {
+                for(int slot=0;slot<2;slot++) {
+                    var rules=(Array)conditions.Invoke(target,new object[]{item,slot,IntPtr.Zero,arena,0});
+                    Require(rules.Length==2,"unexpected carve-out");
+                    Condition(rules,User,0,14);
+                    var blob=Marshal.PtrToStructure(Condition(rules,App,11,12),Nested("Blob"));
+                    var bytes=new byte[(uint)Field(blob,"Size")];
+                    Marshal.Copy((IntPtr)Field(blob,"Data"),bytes,0,bytes.Length);
+                    string end=Encoding.Unicode.GetString(bytes);
+                    Require(end==item.Substring(7).ToLowerInvariant()+"\0","invalid app id suffix");
+                    Require(!(@"C:\Rider\codex.exe"+"\0").EndsWith(end,StringComparison.Ordinal),"foreign exe");
+                }
+                bool rejected=false;
+                try { conditions.Invoke(target,new object[]{item,0,IntPtr.Zero,arena,17899}); }
+                catch(TargetInvocationException e) { rejected=e.InnerException is System.IO.InvalidDataException; }
+                Require(rejected,"store suffix used to allow traffic");
+            }
+        }
+    }
     static void CheckListeners(bool core, int occupied) {
         var proc = Process.GetCurrentProcess();
         string sid = WindowsIdentity.GetCurrent().User.Value;
@@ -140,6 +181,36 @@ class Probe {
                 var check=typeof(AntiWallGuard).GetMethod("ValidPaths", hiddenStatic);
                 check.Invoke(null,new object[]{args[1],args.Skip(2).ToArray()});
             }
+            else if (args[0] == "store") CheckStore(args[1],args[2],args[3]);
+            else if (args[0] == "retire") {
+                Type group=Nested("Group");
+                using(var target=(IDisposable)Activator.CreateInstance(group,IntPtr.Zero,args[1],Sid)) {
+                    var capture=group.GetMethod("Capture",Hidden);
+                    var current=new Dictionary<string,IntPtr>();
+                    capture.Invoke(target,new object[]{args[1],args[2],new[]{args[2]},current});
+                    var old=current[args[2]];
+                    File.Delete(args[2]); // The test supplies an owned temporary fixture only.
+                    Require((IntPtr)group.GetMethod("GetId",Hidden).Invoke(target,new object[]{args[2]})==old,
+                            "lost id during installer file gap");
+                    var denies=(string[])capture.Invoke(target,new object[]{args[1],args[3],new[]{args[3]},current});
+                    Require(denies.Contains(args[2]) && denies.Contains(args[3]),"lost retired block");
+                    Require(current.Count==1 && current.ContainsKey(args[3]),"retired program has a grant");
+                }
+            }
+            else if (args[0] == "rotate") {
+                var rotate=typeof(AntiWallGuard).GetMethod("ReadUpdate",hiddenStatic);
+                var data=Encoding.UTF8.GetBytes(String.Join("\n",args.Skip(4)));
+                object[] request={args[1],args[2],data,null};
+                bool ok=false;
+                try {
+                    var result=(string[])rotate.Invoke(null,request);
+                    Require((string)request[3]==args[4] && result.Contains(args[4]),"wrong entry");
+                    ok=true;
+                } catch(TargetInvocationException e) {
+                    if(!(e.InnerException is ArgumentException)) throw;
+                }
+                Require(ok==bool.Parse(args[3]),"unexpected update acceptance");
+            }
             else if (args[0] == "rules") CheckRules(bool.Parse(args[1]), int.Parse(args[2]));
             else CheckListeners(args[0] == "core", int.Parse(args[1]));
             return 0;
@@ -173,6 +244,41 @@ class NativeLockTests(unittest.TestCase):
 
     def test_static_lock_covers_all_destinations_for_app_and_user(self):
         self.probe(self.client, "rules", "true", "0")
+
+    def test_cross_version_denies_are_scoped_and_cannot_become_permits(self):
+        store = Path(r"C:\Program Files\WindowsApps")
+        for client, name, publisher, image in (
+                ("claude", "Claude", "pzs8sxrjxfjjc", "Claude.exe"),
+                ("codex", "OpenAI.Codex", "2p2nqsd0c76g0", "ChatGPT.exe")):
+            main = store / f"{name}_1.2.3.4_x64__{publisher}/app" / image
+            self.probe(self.client, "store", client, str(main), f"__{publisher}\\app\\")
+            self.probe(self.client, "store", client, str(main).replace(publisher, "other"), "-")
+        self.probe(self.client, "store", "antigravity", r"C:\Apps\Antigravity\Antigravity.exe", "-")
+
+    def test_native_rotation_validates_main_and_helpers_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for client, name, publisher, image, helper in (
+                    ("claude", "Claude", "pzs8sxrjxfjjc", "Claude.exe", "claude-ssh-broker.exe"),
+                    ("codex", "OpenAI.Codex", "2p2nqsd0c76g0", "ChatGPT.exe", "codex.exe")):
+                root = Path(folder).resolve() / "WindowsApps"
+                old = root / f"{name}_1.0.0.0_x64__{publisher}/app" / image
+                new = root / f"{name}_2.0.0.0_x64__{publisher}/app" / image
+                valid = new.parent / "resources" / helper
+                invalid = new.parent / "resources/unrelated.exe"
+                other = root.parent / client / f"{client}.exe"
+                for main in (new, other):
+                    (main.parent / "resources").mkdir(parents=True)
+                    (main.parent / "resources/app.asar").touch()
+                    main.touch()
+                valid.touch()
+                invalid.touch()
+                old.parent.mkdir(parents=True)
+                old.touch()
+                self.probe(self.client, "retire", client, str(old), str(new))
+                self.probe(self.client, "rotate", client, str(old), "true", str(new), str(valid))
+                self.probe(self.client, "rotate", client, str(old), "false", str(new))
+                self.probe(self.client, "rotate", client, str(old), "false", str(new), str(invalid))
+                self.probe(self.client, "rotate", client, str(old), "false", str(other))
 
     def test_temporary_exceptions_are_exact_loopback_tcp_endpoints(self):
         self.probe(self.client, "rules", "true", "52739")

@@ -109,10 +109,11 @@ class NodeLockTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires Windows named maps")
     def test_controller_acknowledges_exact_process_identity_and_stop(self):
         seen = []
+        updates = []
 
         def helper(op, client, paths, *, elevate, channel):
             self.assertEqual((op, client, paths, elevate), ("lock", APP, (IMAGE,), True))
-            with mmap.mmap(-1, 32, tagname="Local\\AntiWall-" + channel) as shared:
+            with mmap.mmap(-1, 32 + NodeLock._PATH_BYTES, tagname="Local\\AntiWall-" + channel) as shared:
                 deadline = time.monotonic() + 6
                 while time.monotonic() < deadline:
                     request, ack, pid, born = struct.unpack_from("<iii4xq", shared)
@@ -120,12 +121,15 @@ class NodeLockTests(unittest.TestCase):
                         return 0
                     if request and request != ack:
                         seen.append((pid, born))
+                        size = struct.unpack_from("<I", shared, 28)[0]
+                        updates.append(shared[32:32 + size].decode("utf-8").splitlines())
                         struct.pack_into("<i", shared, 24, ctypes.windll.kernel32.GetTickCount())
                         struct.pack_into("<i", shared, 4, request)
                     time.sleep(.005)
             return 4
 
-        with patch("antigravity_firewall._run", side_effect=helper) as run:
+        with patch("antigravity_firewall._run", side_effect=helper) as run, \
+                patch("antigravity_firewall._user_sid", return_value="S-1-5-21-123-456-789-1001"):
             lock = NodeLock(APP, [IMAGE])
             process = Mock(pid=os.getpid(), _handle=-1)
             process.poll.return_value = None
@@ -134,12 +138,19 @@ class NodeLockTests(unittest.TestCase):
                 lock.bind(process)
                 self.assertTrue(lock.healthy())
                 lock.bind(None)
+                new = (IMAGE, IMAGE.parent / "resources/bin/language_server.exe")
+                lock.refresh(new, None)
+                self.assertEqual(lock.paths, new)
+                self.assertIsNone(lock.bound)
+                lock.bind(process)
             finally:
                 lock.close()
             self.assertFalse(lock.worker.is_alive())
             self.assertIsNone(lock.error)
             run.assert_called_once()
-            self.assertEqual(seen, [(0, 0), (process.pid, lock.api.born(-1)), (0, 0)])
+            endpoint = process.pid, lock.api.born(-1)
+            self.assertEqual(seen, [(0, 0), endpoint, (0, 0), (0, 0), endpoint])
+            self.assertEqual(updates, [[], [], [], list(map(str, new)), []])
 
     @patch("antigravity_node_picker.AutoReconnect")
     @patch("antigravity_node_picker.ConnectionWatch")

@@ -1,5 +1,7 @@
 """Resolve the installed program paths covered by the optional Windows network guard."""
 
+import ctypes
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,88 @@ _HELPERS = {
     ),
 }
 _CODEX_BIN = ("codex.exe", "codex-command-runner.exe", "codex-code-mode-host.exe")
+
+
+def _registered_packages(client):
+    family = _PACKAGES[client][0]
+    query = ctypes.windll.kernel32.GetPackagesByPackageFamily
+    count, size = ctypes.c_uint32(), ctypes.c_uint32()
+    args = (ctypes.c_wchar_p(family), ctypes.byref(count))
+    result = query(*args, None, ctypes.byref(size), None)
+    if result == 0 and not count.value:
+        return frozenset()
+    if result != 122 or not 0 < count.value <= 1024 or not 0 < size.value <= 1024 * 1024:
+        raise OSError("无法读取桌面包注册状态。")
+    names = (ctypes.c_wchar_p * count.value)()
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if query(*args, names, ctypes.byref(size), buffer):
+        raise OSError("桌面包注册状态正在变化。")
+    return frozenset(name.casefold() for name in names if name)
+
+
+def package_changed(client, main):
+    """Check the current user's registration even when Windows keeps the old directory."""
+    if client not in _PACKAGES or main.parent.parent.parent.name.lower() != "windowsapps":
+        return False
+    return main.parent.parent.name.casefold() not in _registered_packages(client)
+
+
+@lru_cache(maxsize=4)
+def _updated_entry(client, registrations):
+    # The worker asks for the path on every poll. Query the manifest once per
+    # registration change, without caching any WFP or listener verification.
+    path = _package_main(client)
+    if path.parent.parent.name.casefold() not in registrations:
+        raise ValueError("桌面包注册状态正在变化。")
+    return path
+
+
+def same_install(client, previous, current):
+    """Only follow a version change within the same known package or Squirrel install."""
+    if previous == current:
+        return True
+    if client in _PACKAGES:
+        family, aliases = _PACKAGES[client]
+        alias_root = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps"
+        if all(p.name.lower() in aliases and p.parent in (alias_root, alias_root / family)
+               for p in (previous, current)):
+            return True
+        name, publisher = family.lower().rsplit("_", 1)
+        if (previous.parent.parent.parent == current.parent.parent.parent and
+                all(p.parent.name.lower() == "app" and p.parent.parent.parent.name.lower() == "windowsapps"
+                    and p.parent.parent.name.lower().startswith(name + "_")
+                    and p.parent.parent.name.lower().endswith("__" + publisher)
+                    and p.name.lower() in (("claude.exe",) if client == "claude" else ("codex.exe", "chatgpt.exe"))
+                    for p in (previous, current))):
+            return True
+    if client != "claude":
+        return False
+    local = Path(os.environ["LOCALAPPDATA"])
+    return all(path.is_relative_to(local / "AnthropicClaude") and _standalone_root(client, path, local)
+               for path in (previous, current))
+
+
+def current_entry(client, path):
+    """Follow an explicitly saved versioned EXE only inside the same installation."""
+    if client not in _PACKAGES or not path:
+        return path
+    if path.parent.name.lower() == "app" and path.parent.parent.parent.name.lower() == "windowsapps":
+        registrations = _registered_packages(client)
+        if path.parent.parent.name.casefold() in registrations:
+            return path
+        current = _updated_entry(client, registrations)
+        if not same_install(client, path, current):
+            raise ValueError("所选桌面包不属于当前安装，请检查程序路径。")
+        return current
+    if client == "claude" and path.parent.parent == Path(os.environ["LOCALAPPDATA"]) / "AnthropicClaude":
+        # Only follow Squirrel when a versioned path disappeared. Never jump
+        # from a standalone installation to an MSIX package or vice versa.
+        if not path.is_file() and _standalone_root(client, path, Path(os.environ["LOCALAPPDATA"])):
+            from antigravity_clients import default_client_path
+            current = default_client_path(client)
+            if current and same_install(client, path, current):
+                return current
+    return path
 
 
 def _package_main(client, alias=None):

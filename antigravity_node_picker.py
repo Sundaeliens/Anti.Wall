@@ -22,7 +22,7 @@ from antigravity_domain_view import DomainView
 from antigravity_firewall import close_guard_checks, warm_guard_checks
 from antigravity_guard import ClientProtection
 from antigravity_log_view import LogView
-from antigravity_reconnect import AutoReconnect
+from antigravity_reconnect import AutoReconnect, RecoveryGate
 from antigravity_route_log import LOG_FILENAME, RouteJournal
 from antigravity_routes import CLIENT_PORTS, ClientRoutes, groups_for_node
 from antigravity_subscription_dialog import SubscriptionDialog
@@ -190,7 +190,30 @@ def serve(commands, events):
         journal.event(client, message, port=routes.ports[client], choice=routes.choice(client))
         events.put(("reconnect_warning" if warning else "reconnect_notice", f"{app_names[client]} · {message}"))
 
-    reconnect = AutoReconnect(log=journal.event, warn=lambda c, msg: notify(c, msg, warning=True))
+    gate = RecoveryGate(routes, protection, commands)
+
+    def recovery_failed(client, message):
+        try:
+            locked = client in protection.locks or protection.options(client)["locked"]
+        except (ValueError, OSError):
+            locked = True
+        if locked:
+            reconnect.forget(client)
+            protection.isolate(client)
+            try:
+                # End existing tunnels too. Leave the saved node and all other
+                # applications alone; never substitute system/DIRECT here.
+                routes.disable(client)
+            except Exception as exc:
+                journal.event(client, "停止专用代理失败", detail=type(exc).__name__)
+                message += " 请检查专用代理是否已退出。"
+            events.put(("state", routes.states(), ""))
+            if system.tun or system.core:
+                sync_system()
+            message = "已停止该应用的临时放行，保留拦截规则。" + message + " 请在「防直连」中重新校验后再开启。"
+        notify(client, message, warning=True)
+
+    reconnect = AutoReconnect(log=journal.event, warn=recovery_failed, gate=gate)
 
     def track_update(client):
         core = routes.cores.get(client)
@@ -202,33 +225,20 @@ def serve(commands, events):
             except (OSError, ValueError):
                 path = None
             if path:
-                reconnect.track(client, core.app, path)
+                return reconnect.track(client, core.app, path)
             else:
                 reconnect.forget(client)
-                notify(client, "自动接回无法确认安装路径，请检查设置。", warning=True)
+                recovery_failed(client, "自动接回无法确认安装路径，请检查设置。")
+                return False
 
     def launch(client):
         routes.launch(client)
         process = routes.cores[client].app
         watch.track(client, process)
         watch_paths.pop(client, None)
-        track_update(client)
+        if track_update(client) is False and client not in routes.cores:
+            return False
         return process
-
-    def prepare_reconnect(client):
-        # Called both before WM_CLOSE and again after the new instance exits.
-        # A settings change, a stopped listener or a different selection must
-        # never cause launching through a different route.
-        core = routes.cores[client]
-        choice = routes.choice(client)
-        if client not in protection.auto or not choice or core.process.poll() is not None:
-            raise RuntimeError("专用代理未启用。")
-        protection.ensure(client, core.process)
-        if (core.port != routes.ports[client] or not core._owns_listener() or core.selected() != choice):
-            raise RuntimeError("专用端口或所选节点不一致。")
-        # A disable, exit or settings change can arrive while UAC is open.
-        # Process pending commands before acting on the earlier snapshot.
-        return commands.empty()
 
     def poll_updates():
         active = {}
@@ -241,7 +251,7 @@ def serve(commands, events):
             except (ValueError, OSError):
                 path = None  # An installer may be between files.
             active[client] = path, routes.ports[client], process.pid
-        reconnect.poll(active, prepare_reconnect, launch, notify)
+        reconnect.poll(active, gate.prepare, launch, notify)
 
     try:
         journal.set_app_names(dict(app_names, system="系统代理", tun="TUN 虚拟网卡"))
@@ -309,7 +319,7 @@ def serve(commands, events):
                        monitor_paths=(monitor_paths | watch_paths) if domains.enabled else None,
                        on_public=domains.public)
             domains.flush(watch.monitor_error)
-            protection.poll(routes.cores, notify)
+            protection.poll(routes.cores, notify, refresh=gate.refresh, failed=recovery_failed)
             if commands.empty():
                 poll_updates()
                 if job is None and catalog_loaded and schedule.take_due(time()) and routes.entries:
@@ -442,6 +452,8 @@ def serve(commands, events):
                     detail = None
                     if command in ("apply", "enable"):
                         client, choice = data
+                        if client in gate.pins and choice and choice != routes.choice(client):
+                            raise ValueError("正在等待原节点接回。若要更换节点，请先关闭该应用的代理开关。")
                         if command == "enable":
                             started = perf_counter()
                             if client in CLIENT_NAMES:
@@ -481,6 +493,8 @@ def serve(commands, events):
                             core = routes.cores.get(client)
                             protection.ensure(client, core.process if core else None)
                         process = launch(client)
+                        if process is False:
+                            raise RuntimeError("自动接回跟踪失败，已停止该应用的代理。")
                         action = f"启动客户端 PID={process.pid}"
                         if client in CLIENT_NAMES and client not in protection.auto:
                             detail = "自动接回未开启"
@@ -832,9 +846,9 @@ class ProtectionDialog(tk.Toplevel):
         for row, (name, help_text) in enumerate((
             ("防直连", "阻止受保护程序直连外网。退出 Anti.Wall 后，Windows 规则仍然生效。"),
             ("锁定节点", "需管理员授权。仅放行专用代理和已识别的本机通信。退出工具后仍拦截，需取消勾选并应用才能解除。"),
-            ("共用组件", "按完整程序路径生效。Rider 等工具调用同一份 Codex 辅助程序也会受影响。新增版本后请按提示重新校验。"),
-            ("自动接回", "从本工具启动后，进程退出起 120 秒内观察重启。无更新标记但在专用端口外联网时也可能正常关窗并重启。"
-                         "请按提示保存工作。此项无法阻止接回前临时走其他网络。"),
+            ("共用组件", "仅保护已识别的程序。其他工具调用同一份辅助程序也会受影响。锁定时会自动校验更新后的路径。"),
+            ("自动接回", "从本工具启动后，退出起 120 秒内观察重启。配合防直连和锁定节点，接回前核对原节点，失败则停止放行。"
+                         "仅勾选自动接回无法拦截直连。请按提示保存工作。"),
         )):
             ttk.Label(hints, text=name).grid(row=row, column=0, sticky="nw", padx=(0, 14), pady=3)
             ttk.Label(hints, text=help_text, wraplength=table.winfo_reqwidth() - 105,

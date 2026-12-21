@@ -118,6 +118,22 @@ internal static class AntiWallGuard
             @"\\[a-f0-9]{16}\\bin\\(.+)$",RegexOptions.IgnoreCase);
         return runtime.Success && CuaFiles.Contains(runtime.Groups[1].Value,StringComparer.OrdinalIgnoreCase);
     }
+    static bool StoreRoot(string client,string root) {
+        var parent=Directory.GetParent(root);
+        return parent!=null && parent.Parent!=null &&
+            parent.Parent.Name.Equals("WindowsApps",StringComparison.OrdinalIgnoreCase) &&
+            Path.GetFileName(root).Equals("app",StringComparison.OrdinalIgnoreCase) &&
+            ((client=="claude" && Regex.IsMatch(parent.Name,@"^Claude_[\w.-]+__pzs8sxrjxfjjc$",RegexOptions.IgnoreCase)) ||
+             (client=="codex" && Regex.IsMatch(parent.Name,@"^OpenAI\.Codex_[\w.-]+__2p2nqsd0c76g0$",RegexOptions.IgnoreCase)));
+    }
+    static IEnumerable<string> PrivateImages(string client) {
+        if(client=="antigravity") return new[]{@"resources\bin\language_server.exe",@"resources\bin\agy-desktop-helper.exe"};
+        if(client=="claude") return new[]{@"resources\claude-ssh-broker.exe",@"resources\claude-ssh-proxy.exe",
+            @"resources\cowork-svc.exe",@"resources\chrome-native-host.exe",@"resources\app.asar.unpacked\resources\github-mcp\github-mcp-server.exe"};
+        return new[]{@"codex.exe",@"chrome_proxy.exe",@"resources\codex.exe",@"resources\codex-command-runner.exe",@"resources\codex-code-mode-host.exe",
+            @"resources\plugins\openai-bundled\plugins\chrome\extension-host\windows\x64\extension-host.exe"}
+            .Concat(CuaFiles.Select(s=>@"resources\cua_node\bin\"+s));
+    }
     static string[] ValidPaths(string client, string[] paths) {
         if (paths.Length==0 || paths.Length>160) throw new ArgumentException("image count");
         foreach (string p in paths) {
@@ -136,20 +152,10 @@ internal static class AntiWallGuard
         string claudeRoot=Path.Combine(local,"AnthropicClaude");
         if (client=="claude" && main=="claude.exe")
             standalone |= eq(root,claudeRoot) || (eq(Path.GetDirectoryName(root),claudeRoot) && Regex.IsMatch(name,@"^app-\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$"));
-        var packageParent=Directory.GetParent(root);
-        bool package=packageParent!=null && packageParent.Parent!=null && eq(packageParent.Parent.Name,"WindowsApps") && eq(name,"app") &&
-            ((client=="claude" && main=="claude.exe" && Regex.IsMatch(packageParent.Name,@"^Claude_[\w.-]+__pzs8sxrjxfjjc$",RegexOptions.IgnoreCase)) ||
-             (client=="codex" && (main=="chatgpt.exe" || main=="codex.exe") && Regex.IsMatch(packageParent.Name,@"^OpenAI\.Codex_[\w.-]+__2p2nqsd0c76g0$",RegexOptions.IgnoreCase)));
+        bool package=StoreRoot(client,root) && (main==client+".exe" || (client=="codex" && main=="chatgpt.exe"));
         if ((!standalone && !package) || (!File.Exists(Path.Combine(root,@"resources\app.asar")) &&
             !Directory.Exists(Path.Combine(root,@"resources\app")))) throw new ArgumentException("unknown desktop layout");
-        string[] privateFiles=client=="antigravity" ? new[]{@"resources\bin\language_server.exe",@"resources\bin\agy-desktop-helper.exe"} :
-            client=="claude" ? new[]{@"resources\claude-ssh-broker.exe",@"resources\claude-ssh-proxy.exe",
-                @"resources\cowork-svc.exe",@"resources\chrome-native-host.exe",@"resources\app.asar.unpacked\resources\github-mcp\github-mcp-server.exe"} :
-            new[]{@"codex.exe",@"chrome_proxy.exe",@"resources\codex.exe",@"resources\codex-command-runner.exe",@"resources\codex-code-mode-host.exe",
-                @"resources\plugins\openai-bundled\plugins\chrome\extension-host\windows\x64\extension-host.exe"};
-        var allowed=new HashSet<string>(privateFiles.Select(p=>Path.Combine(root,p)),StringComparer.OrdinalIgnoreCase);
-        if (client=="codex")
-            foreach (var suffix in CuaFiles) allowed.Add(Path.Combine(root,@"resources\cua_node\bin",suffix));
+        var allowed=new HashSet<string>(PrivateImages(client).Select(p=>Path.Combine(root,p)),StringComparer.OrdinalIgnoreCase);
         foreach (string p in paths.Skip(1)) {
             if (allowed.Contains(p)) continue;
             bool cached=client=="codex" && CachedCodexImage(local,p);
@@ -163,8 +169,57 @@ internal static class AntiWallGuard
         return paths.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    sealed class Group {
+    // Store upgrades create the new process before the desktop can observe it.
+    // Persist *deny-only* matches for the publisher + app-relative path ahead
+    // of time. FWP_MATCH_PREFIX actually matches the END of a UTF-16 app ID.
+    // Temporary permits always require a fully validated, exact image path.
+    const string SuffixMark="@store:";
+    static string[] BlockTargets(string client,string main,string[] paths) {
+        if(!StoreRoot(client,Path.GetDirectoryName(main))) return paths;
+        string tail=client=="claude" ? @"__pzs8sxrjxfjjc\app\" : @"__2p2nqsd0c76g0\app\";
+        var entry=client=="claude" ? "claude.exe" : "chatgpt.exe";
+        return paths.Concat(PrivateImages(client).Concat(new[]{entry}).Select(s=>SuffixMark+tail+s)).ToArray();
+    }
+
+    static bool SameInstall(string client,string current,string next) {
+        if(String.Equals(current,next,StringComparison.OrdinalIgnoreCase)) return true;
+        string a=Path.GetDirectoryName(current), b=Path.GetDirectoryName(next);
+        if(StoreRoot(client,a) && StoreRoot(client,b))
+            return String.Equals(Directory.GetParent(a).Parent.FullName,Directory.GetParent(b).Parent.FullName,
+                                 StringComparison.OrdinalIgnoreCase);
+        if(client!="claude") return false;
+        string root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AnthropicClaude");
+        return new[]{a,b}.All(dir=>String.Equals(dir,root,StringComparison.OrdinalIgnoreCase) ||
+            (String.Equals(Path.GetDirectoryName(dir),root,StringComparison.OrdinalIgnoreCase) &&
+             Regex.IsMatch(Path.GetFileName(dir),@"^app-\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$")));
+    }
+
+    const int PathBytes=128*1024;
+    static string[] ReadUpdate(string client,string main,byte[] payload,out string next) {
+        if(payload.Length==0 || payload.Length>PathBytes) throw new ArgumentException("update size");
+        var paths=new UTF8Encoding(false,true).GetString(payload).Split('\n');
+        next=paths[0];
+        // The unprivileged writer can only renew this same lock. Check the
+        // installed layout and every helper again on the elevated side.
+        var validated=ValidPaths(client,paths);
+        if(!SameInstall(client,main,next)) throw new ArgumentException("different install");
+        string root=Path.GetDirectoryName(next);
+        // The lower-privilege peer cannot omit an installed private helper
+        // from the replacement policy, even if it sends a valid main path.
+        foreach(string relative in PrivateImages(client)) {
+            string image=Path.Combine(root,relative);
+            if(File.Exists(image) && !validated.Contains(image,StringComparer.OrdinalIgnoreCase))
+                throw new ArgumentException("missing private helper");
+        }
+        return validated;
+    }
+
+    sealed class Group : IDisposable {
         readonly IntPtr engine;
+        // Windows cannot derive an app ID from an EXE that the updater
+        // already removed. Keep validated IDs alive for this helper session
+        // so a withdrawal and a recheck still work in that interval.
+        readonly Dictionary<string,IntPtr> known=new Dictionary<string,IntPtr>(StringComparer.OrdinalIgnoreCase);
         readonly string id, label, sid;
         Guid provider, sublayer;
         readonly byte[] userDescriptor;
@@ -194,7 +249,19 @@ internal static class AntiWallGuard
                 return text.Substring(Locked ? LockedHeader.Length : Header.Length).Split('\n');
             } finally { FwpmFreeMemory0(ref p); }
         }
-        static IntPtr GetId(string path) { IntPtr p; Ok(FwpmGetAppIdFromFileName0(path,out p),"image id"); return p; }
+        IntPtr GetId(string path) {
+            if(path.StartsWith(SuffixMark,StringComparison.Ordinal)) return IntPtr.Zero;
+            IntPtr p;
+            if(!known.TryGetValue(path,out p)) {
+                Ok(FwpmGetAppIdFromFileName0(path,out p),"image id");
+                known.Add(path,p);
+            }
+            return p;
+        }
+        public void Dispose() {
+            foreach(var image in known.Values) { var p=image; FwpmFreeMemory0(ref p); }
+            known.Clear();
+        }
         static Value Address6(string ip,Arena a) { return new Value{Type=11,Data=a.Bytes(IPAddress.Parse(ip).GetAddressBytes())}; }
         static Condition RemoteCondition(int slot,Arena a) {
             // V4 excludes 127/8. V6 excludes both ::1 and ::ffff:127.0.0.0/104 so
@@ -240,13 +307,23 @@ internal static class AntiWallGuard
             }
             return (left.Type==12 || left.Type==14) && Data(Read<Blob>(left.Data)).SequenceEqual(Data(Read<Blob>(right.Data)));
         }
-        bool Matches(Filter filter, int slot,IntPtr appId,Arena a) {
+        Condition[] TargetConditions(string target,int slot,IntPtr appId,Arena a,int port=0) {
+            var conditions=Conditions(slot,appId,a,port);
+            if(target.StartsWith(SuffixMark,StringComparison.Ordinal)) {
+                if(!Locked || port!=0) throw new InvalidDataException("invalid cross-version permission");
+                string suffix=target.Substring(SuffixMark.Length).ToLowerInvariant();
+                conditions[0].Match=11; // FWP_MATCH_PREFIX
+                conditions[0].Value.Data=a.Struct(a.Blob(Encoding.Unicode.GetBytes(suffix+"\0")));
+            }
+            return conditions;
+        }
+        bool Matches(Filter filter,string target,int slot,IntPtr appId,Arena a) {
             if (filter.Provider==IntPtr.Zero || Read<Guid>(filter.Provider)!=provider || filter.Sublayer!=sublayer ||
                 filter.Layer!=Layer(slot) || filter.Count!=(Locked ? 2 : 3) || filter.Action.Type!=Block ||
                 (Locked && (filter.Weight.Type!=4 || filter.Weight.Data==IntPtr.Zero || Marshal.ReadInt64(filter.Weight.Data)!=1)) ||
                 (filter.Flags & (Persistent|DisabledFilter))!=Persistent || filter.Conditions==IntPtr.Zero) return false;
             // BFE may sort the conditions by layer field index.
-            foreach(var need in Conditions(slot,appId,a)) {
+            foreach(var need in TargetConditions(target,slot,appId,a)) {
                 bool found=false;
                 for (int i=0;i<filter.Count;i++) {
                     var actual=Read<Condition>(IntPtr.Add(filter.Conditions,i*Marshal.SizeOf(typeof(Condition))));
@@ -260,16 +337,14 @@ internal static class AntiWallGuard
         public bool Verified(string[] paths) {
             foreach(string path in paths) {
                 IntPtr appId=GetId(path);
-                try {
-                    for(int i=0;i<Slots;i++) {
-                        var key=FilterKey(path,i); IntPtr p;
-                        uint status=FwpmFilterGetByKey0(engine,ref key,out p);
-                        if(status==MissingFilter) return false;
-                        Ok(status,"filter read");
-                        try { using(var a=new Arena()) if(!Matches(Read<Filter>(p),i,appId,a)) return false; }
-                        finally { FwpmFreeMemory0(ref p); }
-                    }
-                } finally { FwpmFreeMemory0(ref appId); }
+                for(int i=0;i<Slots;i++) {
+                    var key=FilterKey(path,i); IntPtr p;
+                    uint status=FwpmFilterGetByKey0(engine,ref key,out p);
+                    if(status==MissingFilter) return false;
+                    Ok(status,"filter read");
+                    try { using(var a=new Arena()) if(!Matches(Read<Filter>(p),path,i,appId,a)) return false; }
+                    finally { FwpmFreeMemory0(ref p); }
+                }
             }
             return true;
         }
@@ -285,7 +360,7 @@ internal static class AntiWallGuard
         }
         void Add(IntPtr handle,Guid key,string path,int slot,IntPtr appId,IntPtr rights,int port) {
             using(var a=new Arena()) {
-                var rules=Conditions(slot,appId,a,port);
+                var rules=TargetConditions(path,slot,appId,a,port);
                 int size=Marshal.SizeOf(typeof(Condition)); var ptr=a.Alloc(rules.Length*size);
                 for(int i=0;i<rules.Length;i++) Marshal.StructureToPtr(rules[i],IntPtr.Add(ptr,i*size),false);
                 var filter=new Filter{Key=key,Display=new Display{Name=a.Text("Anti.Wall / "+Path.GetFileName(path))},
@@ -309,9 +384,7 @@ internal static class AntiWallGuard
                 Ok(FwpmSubLayerAdd0(engine,ref layer,policyAccess),"sublayer add");
                 foreach(var path in paths) {
                     IntPtr appId=GetId(path);
-                    try {
-                        for (int slot=0;slot<Slots;slot++) Add(engine,FilterKey(path,slot),path,slot,appId,policyAccess,0);
-                    } finally { FwpmFreeMemory0(ref appId); }
+                    for (int slot=0;slot<Slots;slot++) Add(engine,FilterKey(path,slot),path,slot,appId,policyAccess,0);
                 }
             }
         }
@@ -353,7 +426,14 @@ internal static class AntiWallGuard
                 Ok(FwpmTransactionCommit0(handle),"listener commit");
             } catch { FwpmTransactionAbort0(handle); throw; }
         }
-        public void Monitor(string client,string[] paths,string descriptor) {
+        string[] Capture(string client,string main,string[] paths,Dictionary<string,IntPtr> images) {
+            // Old images stay on the deny list while a version is replaced.
+            // Only the newly validated set can receive an endpoint exception.
+            images.Clear();
+            foreach(string path in paths) images.Add(path,GetId(path));
+            return BlockTargets(client,main,known.Keys.OrderBy(p=>p,StringComparer.OrdinalIgnoreCase).ToArray());
+        }
+        public void Monitor(string client,string main,string[] paths,string descriptor) {
             if(!Regex.IsMatch(descriptor,@"^[1-9]\d{0,9}-[1-9]\d{0,18}-[0-9a-f]{32}\z"))
                 throw new ArgumentException("lock owner");
             string[] owner=descriptor.Split('-');
@@ -361,7 +441,7 @@ internal static class AntiWallGuard
             using(var parent=Process.GetProcessById(Int32.Parse(owner[0])))
             using(var self=Process.GetCurrentProcess())
             using(var map=MemoryMappedFile.OpenExisting(@"Local\AntiWall-"+descriptor,MemoryMappedFileRights.ReadWrite))
-            using(var view=map.CreateViewAccessor(0,32,MemoryMappedFileAccess.ReadWrite))
+            using(var view=map.CreateViewAccessor(0,32+PathBytes,MemoryMappedFileAccess.ReadWrite))
             using(var arena=new Arena()) {
                 int session=parent.SessionId;
                 if(session!=self.SessionId || parent.StartTime.ToFileTimeUtc()!=Int64.Parse(owner[1]) ||
@@ -370,8 +450,8 @@ internal static class AntiWallGuard
                 var keys=new List<Guid>();
                 IntPtr handle=IntPtr.Zero;
                 try {
-                    foreach(string path in paths) images.Add(path,GetId(path));
-                    Configure(paths,false,true);
+                    var blocks=Capture(client,main,paths,images);
+                    Configure(blocks,false,true);
                     IntPtr info=arena.Struct(new Session{Flags=1,Timeout=3000});
                     Ok(FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,info,out handle),"listener session");
                     int[] previous4=new int[0],previous6=new int[0];
@@ -380,7 +460,25 @@ internal static class AntiWallGuard
                         int ticket=view.ReadInt32(0);
                         if(ticket<0) break;
                         int pid=view.ReadInt32(8); long created=view.ReadInt64(16);
+                        int length=view.ReadInt32(28);
                         if(ticket==0 || ticket!=view.ReadInt32(0)) continue;
+                        if(ticket!=acknowledged && length!=0) {
+                            if(length<0 || length>PathBytes) throw new ArgumentException("update length");
+                            byte[] bytes=new byte[length];
+                            if(view.ReadArray(32,bytes,0,length)!=length) throw new EndOfStreamException();
+                            if(ticket!=view.ReadInt32(0)) continue;
+                            string next;
+                            var wanted=ReadUpdate(client,main,bytes,out next);
+                            // Dynamic permits reference the old sublayer. Withdraw
+                            // them first. Configure swaps persistent denies in a
+                            // single WFP transaction; failure retains the old set.
+                            previous4=previous6=new int[0];
+                            if(keys.Count>0) Refresh(handle,images,keys,previous4,previous6);
+                            blocks=Capture(client,next,wanted,images);
+                            Configure(blocks,false,true);
+                            paths=wanted; main=next;
+                            if(ticket!=view.ReadInt32(0)) continue;
+                        }
                         if(fastChecks>0) fastChecks--;
                         int[] v4,v6;
                         AntiWallListeners.Find(paths,sid,session,reserved,pid,created,out v4,out v6);
@@ -390,7 +488,7 @@ internal static class AntiWallGuard
                             fastChecks=100;
                         }
                         if(ticket!=acknowledged) {
-                            if(!Verified(paths)) throw new InvalidDataException("lock verification");
+                            if(!Verified(blocks)) throw new InvalidDataException("lock verification");
                             acknowledged=ticket;
                             fastChecks=300;
                         }
@@ -399,7 +497,6 @@ internal static class AntiWallGuard
                     } while(!parent.WaitForExit(fastChecks>0 ? 15 : 100));
                 } finally {
                     if(handle!=IntPtr.Zero) FwpmEngineClose0(handle);
-                    foreach(var image in images.Values) { var ptr=image; FwpmFreeMemory0(ref ptr); }
                     view.Write(4,0);
                 }
             }
@@ -419,20 +516,21 @@ internal static class AntiWallGuard
             if(op=="remove" && wanted.Length!=0) throw new ArgumentException("remove takes no image list");
             IntPtr engine; Ok(FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,IntPtr.Zero,out engine),"engine open");
             try {
-                var group=new Group(engine,client,sid);
-                if(op=="check") {
-                    // An ordinary Windows user can read our objects but cannot start an
-                    // engine-wide read transaction. DACLs grant the owner read-only access.
-                    var manifest=group.Manifest();
-                    if(manifest==null) return 3;
-                    if(wanted.Length==0) return 0;
-                    if(group.Locked || !manifest.SequenceEqual(wanted,StringComparer.OrdinalIgnoreCase) || !group.Verified(wanted)) return 3;
-                    var after=group.Manifest();
-                    return after!=null && !group.Locked && manifest.SequenceEqual(after,StringComparer.OrdinalIgnoreCase)?0:3;
+                using(var group=new Group(engine,client,sid)) {
+                    if(op=="check") {
+                        // An ordinary Windows user can read our objects but cannot start an
+                        // engine-wide read transaction. DACLs grant the owner read-only access.
+                        var manifest=group.Manifest();
+                        if(manifest==null) return 3;
+                        if(wanted.Length==0) return 0;
+                        if(group.Locked || !manifest.SequenceEqual(wanted,StringComparer.OrdinalIgnoreCase) || !group.Verified(wanted)) return 3;
+                        var after=group.Manifest();
+                        return after!=null && !group.Locked && manifest.SequenceEqual(after,StringComparer.OrdinalIgnoreCase)?0:3;
+                    }
+                    if(op=="lock") group.Monitor(client,args[4],wanted,args[3]);
+                    else group.Configure(wanted,op=="remove",false);
+                    return 0;
                 }
-                if(op=="lock") group.Monitor(client,wanted,args[3]);
-                else group.Configure(wanted,op=="remove",false);
-                return 0;
             } finally { FwpmEngineClose0(engine); }
         } catch(WfpError e) {
             Console.Error.WriteLine(e.Message); return e.Code==5 || e.Code==0x80070005 ? 5:4;

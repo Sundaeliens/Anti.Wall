@@ -364,7 +364,7 @@ class ReplacementTests(unittest.TestCase):
                                              (20, ip_address("127.0.0.1"), 7897)}
         self.assertIsNone(self.inspect())
         self.api.arguments.return_value = ["--updated"]
-        self.assertEqual(self.inspect(), _Replacement(20, 110, 81, False))
+        self.assertEqual(self.inspect(), _Replacement(20, 110, 81, False, image=self.image))
         self.api.processes.return_value[30] = (14, "Antigravity.exe")
         self.assertIsNone(self.inspect())
         self.assertIn("多个候选", self.tracked.pending_reason)

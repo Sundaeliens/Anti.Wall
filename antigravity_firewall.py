@@ -303,10 +303,12 @@ def clear_guard(client):
 class NodeLock:
     """One authenticated helper per enabled lock. Never send a configurable port.
 
-    The 32-byte local mapping holds request/ack, core PID, its FILETIME and
-    helper heartbeat. The helper independently checks the client, SID, session,
-    port and listener ownership. Its dynamic rules end with the owning process.
+    The 32-byte header holds request/ack, core PID, its FILETIME, heartbeat
+    and optional UTF-8 path list length. The helper independently checks the
+    install, SID, session, port and listener ownership again on every rotation.
     """
+
+    _PATH_BYTES = 128 * 1024
 
     def __init__(self, client, paths):
         from antigravity_connection_watch import _WindowsTables
@@ -316,7 +318,7 @@ class NodeLock:
             raise RuntimeError("无法确认 Anti.Wall 进程身份。")
         self.client, self.paths = client, tuple(paths)
         self.channel = f"{os.getpid()}-{born}-{secrets.token_hex(16)}"
-        self.shared = mmap.mmap(-1, 32, tagname="Local\\AntiWall-" + self.channel)
+        self.shared = mmap.mmap(-1, 32 + self._PATH_BYTES, tagname="Local\\AntiWall-" + self.channel)
         self.error = None
         self.ticket = 0
         self.bound = None
@@ -338,7 +340,21 @@ class NodeLock:
         elapsed = (ctypes.windll.kernel32.GetTickCount() - heartbeat) & 0xffffffff
         return elapsed < 5000
 
+    def refresh(self, paths, process):
+        """Revalidate an update in the existing authorized helper, never elevate on a timer."""
+        paths = tuple(paths)
+        if not self.healthy() or not paths:
+            raise RuntimeError("原节点锁不可用，不能自动刷新。")
+        payload = "\n".join(_arguments("lock", self.client, _user_sid(), paths)[3:]).encode("utf-8")
+        if len(payload) > self._PATH_BYTES:
+            raise RuntimeError("更新后的程序列表过长，节点锁未放行。")
+        self._request(process, payload)
+        self.paths = paths
+
     def bind(self, process):
+        self._request(process, b"")
+
+    def _request(self, process, payload):
         pid = born = 0
         if process is not None:
             pid = process.pid
@@ -349,6 +365,9 @@ class NodeLock:
         self.ticket += 1
         struct.pack_into("<i", self.shared, 0, 0)
         struct.pack_into("<i4xq", self.shared, 8, pid, born)
+        struct.pack_into("<I", self.shared, 28, len(payload))
+        if payload:
+            self.shared[32:32 + len(payload)] = payload
         struct.pack_into("<i", self.shared, 0, self.ticket)
         if first:
             self.worker.start()
@@ -362,7 +381,7 @@ class NodeLock:
                 # timeout if the reserved listener belongs to a different PID.
                 deadline = min(deadline, time.monotonic() + 5)
             if time.monotonic() >= deadline:
-                raise RuntimeError("节点锁未能确认专用端口或授权超时，请重新校验。")
+                raise GuardError("节点锁未能确认专用端口或授权超时，请重新校验。", 24)
             self.worker.join(0.025)
         raise self.error or RuntimeError("节点锁助手已退出，请重新校验。")
 

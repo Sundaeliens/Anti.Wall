@@ -4,14 +4,13 @@ from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes as w
 from dataclasses import dataclass
-import os
 from pathlib import Path
 import time
 
 from antigravity_clients import ClientStillRunning, _GUI_NAMES
 from antigravity_connection_watch import (_CLASH_IMAGES, _WindowsTables, _bind, _owners,
                                            _public_tcp, _store_alias)
-from antigravity_guard_targets import _standalone_root
+from antigravity_guard_targets import same_install as _same_install
 
 
 _SECOND = 10_000_000  # Windows FILETIME ticks
@@ -29,21 +28,20 @@ def _now():
     return time.time_ns() // 100 + 116444736000000000
 
 
-def _same_install(client, previous, current):
-    if previous == current:
-        return True
-    # Only the versioned Claude install changes its configured path on update.
-    # For Windows Store apps the alias stays fixed; the backing image can move.
-    if client != "claude":
-        return False
-    local = Path(os.environ["LOCALAPPDATA"])
-    return all(path.is_relative_to(local / "AnthropicClaude")
-               and _standalone_root(client, path, local) for path in (previous, current))
-
-
 def _fingerprint(image):
-    info = image.stat()
-    return image, info.st_ino, info.st_size, info.st_mtime_ns
+    def signature(path):
+        info = path.stat()
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    result = [image, signature(image)]
+    # Some Electron updates only replace the resources or the language
+    # server. Under a working block no outside socket will give them away.
+    for name in ("resources/app.asar", "resources/app/package.json", "resources/bin/language_server.exe"):
+        try:
+            result.append(signature(image.parent / name))
+        except FileNotFoundError:
+            result.append(None)
+    return tuple(result)
 
 
 def _proxy_argument(args, port):
@@ -59,6 +57,7 @@ class _Replacement:
     proxied: bool
     # Without an update marker, require evidence from this process tree.
     outside: str = ""
+    image: Path = None
 
 
 @dataclass
@@ -216,14 +215,15 @@ class _Windows(_WindowsTables):
                     continue  # Chromium helper, not a desktop window.
                 if client == "antigravity" and any(arg == "--import" or arg.startswith("--import=") for arg in args):
                     continue  # Antigravity also runs its Node worker under the desktop EXE.
-                updated = (_fingerprint(self.image(handle)) != tracked.fingerprint
+                image = self.image(handle)
+                updated = (_fingerprint(image) != tracked.fingerprint
                            or bool({"--updated", "--squirrel-firstrun"}.intersection(args)))
-                candidates.append((pid, born, _proxy_argument(args, port), updated))
+                candidates.append((pid, born, _proxy_argument(args, port), updated, image))
             if len(candidates) != 1:
                 if candidates:
                     tracked.pending_reason = "同一安装位置有多个候选主进程"
                 return None
-            pid, born, proxied, updated = candidates[0]
+            pid, born, proxied, updated, image = candidates[0]
             outside = ""
             if not proxied:
                 pids = _owners(rows, {pid: (client, born)}, lambda p: self.pin(p, handles))
@@ -249,7 +249,7 @@ class _Windows(_WindowsTables):
                     if not outside:
                         tracked.pending_reason = _IDLE_RESTART
                         return None
-            return _Replacement(pid, born, self.main_window(pid), proxied, outside)
+            return _Replacement(pid, born, self.main_window(pid), proxied, outside, image)
 
     def request_close(self, target):
         with ExitStack() as handles:
@@ -267,21 +267,97 @@ class _Windows(_WindowsTables):
             return bool(born and born != target.born)
 
 
+class _RecoveryError(RuntimeError):
+    """Local diagnostics that contain neither commands nor subscriber data."""
+
+
+class RecoveryGate:
+    """Pin a monitored exit to the same core, subscription ID, node and port."""
+
+    def __init__(self, routes, protection, commands):
+        self.routes, self.protection, self.commands = routes, protection, commands
+        self.pins = {}
+
+    def _identity(self, client):
+        core = self.routes.cores[client]
+        choice = self.routes.choice(client)
+        if (client not in self.protection.auto or not choice or core.process.poll() is not None
+                or core.port != self.routes.ports[client]):
+            raise _RecoveryError("原专用端口不可用。")
+        return core.process, core.port, self.routes.reference(choice)
+
+    def freeze(self, client):
+        if not self.protection.options(client)["locked"]:
+            return
+        if client not in self.protection.locks:
+            raise _RecoveryError("找不到节点锁。")
+        self.protection.bind(client, None)
+        self.pins[client] = self._identity(client)
+
+    def verify(self, client):
+        identity = self._identity(client)
+        if client in self.pins and identity != self.pins[client]:
+            raise _RecoveryError("更新期间原专用端口、订阅或节点已变化。")
+        core = self.routes.cores[client]
+        if not core._owns_listener() or core.selected() != self.routes.choice(client):
+            raise _RecoveryError("专用端口归属或原节点不一致。")
+        return core.process
+
+    def refresh(self, client):
+        """Rotate only the paths; a withdrawn permission must stay withdrawn."""
+        process = None
+        bound = self.protection.previous_binding(client)
+        if client not in self.pins and bound is not None and client in self.routes.cores:
+            core = self.routes.cores[client]
+            if core.process is not bound or core.process.poll() is not None or (
+                    core.port != self.routes.ports[client] or
+                    not core._owns_listener() or core.selected() != self.routes.choice(client)):
+                raise _RecoveryError("刷新防护时无法确认原节点。")
+            process = core.process
+        return self.protection.renew(client, process)
+
+    def prepare(self, client, *, hold=False, image=None):
+        process = self.verify(client)
+        if client not in self.pins:
+            self.protection.ensure(client, process)
+            return self.commands.empty()
+        # Verify the exact new image while its port is still closed. The
+        # update window must not use a stale or foreign loopback listener.
+        if not self.protection.renew(client, None, recheck=True):
+            return False
+        lock = self.protection.locks[client]
+        if image is not None and image != lock.paths[0]:
+            raise _RecoveryError("重启进程与已保护的安装路径不符。")
+        if not self.commands.empty():
+            return False
+        process = self.verify(client)
+        if not hold:
+            self.protection.bind(client, process)
+            self.verify(client)
+            if not self.commands.empty():
+                self.protection.bind(client, None)
+                return False
+        return True
+
+
 class AutoReconnect:
     """Called by the proxy worker. No waits or process termination in the polling loop."""
 
-    def __init__(self, *, log=None, warn=None):
+    def __init__(self, *, log=None, warn=None, gate=None):
         self._api = None
         self._tracked = {}
         self._last_close = {}
         self._log = log or (lambda client, message: None)
         self._warn = warn
+        self._gate = gate
 
     def _stop(self, client, notify, reason):
         self.forget(client)
         (self._warn or notify)(client, reason)
 
     def forget(self, client):
+        if self._gate is not None:
+            self._gate.pins.pop(client, None)
         tracked = self._tracked.pop(client, None)
         if tracked and isinstance(tracked.process, _Adopted):
             self._api.close(tracked.process._handle)
@@ -311,7 +387,7 @@ class AutoReconnect:
             signature = _fingerprint(self._api.image(int(process._handle)))
         except (AttributeError, OSError, ValueError) as exc:
             (self._warn or self._log)(client, f"无法启动自动接回跟踪（{type(exc).__name__}），请检查安装路径。")
-            return  # Unverifiable launch. Never affect a successful manual start.
+            return False
         self._tracked[client] = _Launch(process, Path(path), signature)
         self._log(client, f"自动接回已跟踪 PID={process.pid}")
 
@@ -327,7 +403,8 @@ class AutoReconnect:
                 elif tracked.process.poll() is not None:
                     self._recover(client, tracked, route, prepare, launch, notify)
             except Exception as exc:
-                self._stop(client, notify, f"自动接回失败（{type(exc).__name__}），请检查防护并手动启动。")
+                detail = str(exc) if isinstance(exc, _RecoveryError) else type(exc).__name__
+                self._stop(client, notify, f"自动接回失败（{detail}），请检查防护并手动启动。")
 
     def _recover(self, client, tracked, route, prepare, launch, notify):
         api = self._api
@@ -337,6 +414,8 @@ class AutoReconnect:
             return
         if not tracked.exited:
             tracked.exited = api.exit_time(tracked.process)
+            if self._gate is not None:
+                self._gate.freeze(client)
             self._log(client, f"原进程 PID={tracked.process.pid} 已退出，自动接回将观察 120 秒。")
         if not tracked.exited <= now <= tracked.exited + _UPDATE_WINDOW:
             if tracked.pending_reason or tracked.candidate:
@@ -399,7 +478,12 @@ class AutoReconnect:
         if target != previous or not tracked.stable_since:
             tracked.stable_since = now
             return
-        if now - tracked.stable_since < _STABLE_WINDOW or prepare(client) is False:
+        if now - tracked.stable_since < _STABLE_WINDOW:
+            return
+        if self._gate is not None and client in self._gate.pins:
+            if not self._gate.prepare(client, hold=True, image=target.image):
+                return
+        elif prepare(client) is False:
             return
         # Protection setup can take time. Verify the identical new instance,
         # its routing and its window again immediately before asking it to exit.
@@ -413,7 +497,10 @@ class AutoReconnect:
         notify(client, f"已请求正常关闭更新窗口 PID={target.pid}，等待退出后自动接回。")
 
     def _adopt(self, client, target, route, prepare, notify):
-        if prepare(client) is False:
+        if self._gate is not None and client in self._gate.pins:
+            if not self._gate.prepare(client, image=target.image):
+                return
+        elif prepare(client) is False:
             return
         replacement = self._api.adopt(target, Path(route[0]))
         self.forget(client)
@@ -438,11 +525,19 @@ class AutoReconnect:
                 tracked.reminded = True
                 notify(client, "请保存工作并完全退出客户端（含托盘）。仍在等待自动接回，无需重复启动。")
             return
-        if not route[0] or prepare(client) is False:
+        if not route[0]:
+            return
+        if self._gate is not None and client in self._gate.pins:
+            if not self._gate.prepare(client, image=tracked.candidate.image):
+                return
+        elif prepare(client) is False:
             return
         try:
-            launch(client)
+            if launch(client) is False:
+                return  # A failed launch tracker already notified and isolated this client.
         except ClientStillRunning:
+            if self._gate is not None and client in self._gate.pins:
+                self._gate.protection.bind(client, None)
             # The desktop's helpers sometimes outlive the GUI. Only retry a
             # proven pre-launch refusal, never an ambiguous Popen failure.
             if not tracked.retry_until:
