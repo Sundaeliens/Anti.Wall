@@ -31,7 +31,7 @@ class NodeListOrderTests(unittest.TestCase):
         p.candidates, p.results, p.waiting = {}, {}, set()
         p.system, p.observed_routes, p.pending_enable = {}, {}, None
         for name in ("settings_button", "manage_button", "guard_button", "domain_button", "add_button", "rules_button",
-                     "apply", "system_panel", "app_list"):
+                     "diagnostic_button", "apply", "system_panel", "app_list"):
             setattr(p, name, Mock())
         p.progress = tk.StringVar(self.root)
         p.commands, p.events = Queue(), Queue()

@@ -17,6 +17,9 @@ from antigravity_settings import (config_dir, default_app_path, initialize_confi
                                   save_app_paths, stored_app_paths)
 from antigravity_clients import CLIENT_NAMES
 from antigravity_connection_watch import ConnectionWatch
+from antigravity_diagnostics import DiagnosticJobs
+from antigravity_diagnostic_view import DiagnosticView
+from antigravity_network_protection import NetworkProtection
 from antigravity_domains import DomainMonitor, history_path
 from antigravity_domain_view import DomainView
 from antigravity_firewall import close_guard_checks, warm_guard_checks
@@ -138,6 +141,9 @@ def serve(commands, events):
     journal.on_connection = domains.connection
     reported_routes = {}
     protection = ClientProtection(store.data_dir, journal)
+    network = NetworkProtection(store.data_dir, journal)
+    checks = DiagnosticJobs(commands, events)
+    diagnostics_open, last_network = False, None
     reported_log_error = ""
     journal.event(None, "Anti.Wall 启动", detail=APP_TITLE)
     stopping = Event()
@@ -190,6 +196,10 @@ def serve(commands, events):
         journal.event(client, message, port=routes.ports[client], choice=routes.choice(client))
         events.put(("reconnect_warning" if warning else "reconnect_notice", f"{app_names[client]} · {message}"))
 
+    def network_warning(client, message):
+        journal.event(client, message)
+        events.put(("shield_warning", f"{app_names[client]} · {message}"))
+
     gate = RecoveryGate(routes, protection, commands)
 
     def recovery_failed(client, message):
@@ -231,8 +241,11 @@ def serve(commands, events):
                 recovery_failed(client, "自动接回无法确认安装路径，请检查设置。")
                 return False
 
-    def launch(client):
-        routes.launch(client)
+    def launch(client, *, interactive=False):
+        if client in routes.cores and network.ensure(client, interactive=interactive):
+            routes.launch(client, protect_network=True)
+        else:
+            routes.launch(client)
         process = routes.cores[client].app
         watch.track(client, process)
         watch_paths.pop(client, None)
@@ -320,6 +333,13 @@ def serve(commands, events):
                        on_public=domains.public)
             domains.flush(watch.monitor_error)
             protection.poll(routes.cores, notify, refresh=gate.refresh, failed=recovery_failed)
+            network.poll(routes.cores, network_warning)
+            checks.check_routes(routes)
+            if diagnostics_open:
+                current = network.states(), routes.states()
+                if current != last_network:
+                    last_network = current
+                    events.put(("network_state", *current))
             if commands.empty():
                 poll_updates()
                 if job is None and catalog_loaded and schedule.take_due(time()) and routes.entries:
@@ -355,7 +375,28 @@ def serve(commands, events):
             if command == "close":
                 break
             try:
-                if command == "refresh_traffic":
+                if command == "network_view":
+                    diagnostics_open, last_network = data, None
+                    if not data:
+                        for key in CLIENT_NAMES:
+                            checks.stop(key)
+                elif command == "network_start":
+                    checks.start(routes, watch, *data)
+                elif command == "network_stop":
+                    checks.stop(data)
+                elif command == "network_complete":
+                    checks.finish(*data)
+                elif command == "network_save":
+                    client, enabled = data
+                    try:
+                        network.configure(client, enabled, client in routes.cores)
+                    except Exception as exc:
+                        journal.event(client, "网络保护设置失败", detail=type(exc).__name__)
+                        error = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "请检查配置目录和授权。"
+                    else:
+                        error = ""
+                    events.put(("network_saved", client, network.states(), error))
+                elif command == "refresh_traffic":
                     traffic.refresh()
                     push_traffic()
                 elif command == "domain_enable":
@@ -403,6 +444,8 @@ def serve(commands, events):
                         routes.remove_app(data)
                         notice = "已从列表移除应用。"
                     watch_paths.clear()
+                    if command == "refresh_paths":
+                        network.poll(routes.cores, network_warning, recheck_paths=True)
                     apps = app_snapshot()
                     events.put(("apps_changed", apps, routes.states(), selected, notice))
                     if system.tun or system.core:
@@ -459,6 +502,7 @@ def serve(commands, events):
                             if client in CLIENT_NAMES:
                                 core = routes.cores.get(client)
                                 protection.ensure(client, core.process if core else None)
+                                network.ensure(client, interactive=True)
                             guard_done = perf_counter()
                         routes.select(client, choice, enable=command == "enable")
                         if command == "enable":
@@ -492,7 +536,7 @@ def serve(commands, events):
                         if client in CLIENT_NAMES:
                             core = routes.cores.get(client)
                             protection.ensure(client, core.process if core else None)
-                        process = launch(client)
+                        process = launch(client, interactive=True)
                         if process is False:
                             raise RuntimeError("自动接回跟踪失败，已停止该应用的代理。")
                         action = f"启动客户端 PID={process.pid}"
@@ -557,12 +601,14 @@ def serve(commands, events):
             for client in CLIENT_NAMES:
                 reconnect.forget(client)
             protection.close()
+            network.close()
             for client in routes.cores:
                 journal.event(client, "工具退出，关闭代理", port=routes.ports[client], choice=routes.choice(client))
             routes.close()
         finally:
             try:
                 domains.close()
+                checks.close()
                 downloads.shutdown(wait=True, cancel_futures=True)
                 batch.shutdown(wait=True, cancel_futures=True)
                 traffic.close()
@@ -923,6 +969,7 @@ class Picker:
         self.busy = True
         self.pending_enable = None
         self.observed_routes = {}
+        self.diagnostic_ips = {}
         self.route_notice = ""
         self.log_view = None
         self.domain_error = ""
@@ -970,6 +1017,8 @@ class Picker:
         self.add_button = ttk.Button(apps_header, text="＋ 添加应用", style="Primary.TButton",
                                      command=self.edit_application)
         self.add_button.pack(side="right")
+        self.diagnostic_button = ttk.Button(apps_header, text="网络诊断", command=self.open_diagnostics)
+        self.diagnostic_button.pack(side="right", padx=(0, 7))
         self.app_list = AppList(apps_panel, self.select_client, self.toggle_client, self.launch_client,
                                 self.edit_application, self.remove_application, self.show_rules)
         self.app_list.pack(fill="x")
@@ -1115,6 +1164,7 @@ class Picker:
         self.guard_button.configure(state="normal" if available else "disabled")
         self.domain_button.configure(state="normal" if available else "disabled")
         self.add_button.configure(state="normal" if available else "disabled")
+        self.diagnostic_button.configure(state="normal" if available else "disabled")
         self.group_combo.configure(state="readonly" if available and self.catalog else "disabled")
         self.apply.configure(state="normal" if available and selected else "disabled")
         can_test = available and not self.waiting
@@ -1182,6 +1232,13 @@ class Picker:
         self.system["tun_pending"] = True
         self.send("tun_enable", choice, "正在检查路由并连接 TUN 服务…" if service_mode else
                   "正在检查路由并申请 TUN 的管理员权限…")
+
+    def open_diagnostics(self):
+        if self.dialog and self.dialog.winfo_exists():
+            self.dialog.lift()
+        else:
+            self.dialog = DiagnosticView(self.root, self.commands.put, self.client, self.states,
+                                         self.observed_routes, self.diagnostic_ips)
 
     def open_domains(self):
         if self.dialog and self.dialog.winfo_exists():
@@ -1529,6 +1586,10 @@ class Picker:
 
     def handle(self, event):
         kind = event[0]
+        if kind.startswith("network_"):
+            if isinstance(self.dialog, DiagnosticView) and self.dialog.winfo_exists():
+                self.dialog.handle(event)
+            return
         if kind == "domain_enabled":
             self.domain_enabled = event[1]
             return
@@ -1576,17 +1637,20 @@ class Picker:
                 self.status.set("未接管，原 Windows 代理设置保持不变。")
                 self.controls()
             return
-        if kind in ("reconnect_notice", "reconnect_warning"):
+        if kind in ("reconnect_notice", "reconnect_warning", "shield_warning"):
             self.status.set(event[1])
-            if kind == "reconnect_warning" and not self.closing:
+            if kind != "reconnect_notice" and not self.closing:
+                title = "Anti.Wall · 网络保护" if kind == "shield_warning" else "Anti.Wall · 自动接回"
                 if self.hidden_to_tray:
-                    if self.tray and self.tray.warn("Anti.Wall · 自动接回", event[1]):
+                    if self.tray and self.tray.warn(title, event[1]):
                         return
                     self.restore_window()
-                messagebox.showwarning("Anti.Wall · 自动接回", event[1], parent=self.root)
+                messagebox.showwarning(title, event[1], parent=self.root)
             return
         if kind == "observed_routes":
             self.observed_routes = event[1]
+            if isinstance(self.dialog, DiagnosticView) and self.dialog.winfo_exists():
+                self.dialog.observe(self.observed_routes)
             previous = self.route_notice
             names = "、".join(f"{self.apps[c]['name']}（{info.alert.text}）"
                              for c, info in self.observed_routes.items() if info.alert and c in self.apps)

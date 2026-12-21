@@ -64,6 +64,56 @@ class Probe {
             case 4: Check6(Condition(rules, Remote, 1, 11), "::ffff:127.255.255.255"); break;
         }
     }
+    static string AddressKey(object value, int slot) {
+        if(slot==0) return Value(value,3).ToInt64().ToString("X8");
+        var bytes=new byte[16];
+        Marshal.Copy(Value(value,11), bytes,0,16);
+        return BitConverter.ToString(bytes).Replace("-","");
+    }
+    static void CheckNetwork() {
+        Type group=Nested("Group");
+        var image=new IntPtr(654321);
+        using(var target=(IDisposable)Activator.CreateInstance(group,IntPtr.Zero,"codex",Sid))
+        using(var arena=(IDisposable)Activator.CreateInstance(Nested("Arena"),true)) {
+            group.GetField("Locked",Hidden).SetValue(target,true);
+            var method=group.GetMethod("NetworkConditions",Hidden);
+            var local=new[]{"0.0.0.0","10.0.0.1","10.255.255.255","100.64.0.1","100.127.255.255",
+                "127.0.0.1","127.255.255.255","169.254.2.8","172.16.0.1","172.31.255.255",
+                "192.168.0.1","192.168.255.255","224.0.0.251","239.255.255.250","255.255.255.255"};
+            var internet=new[]{"1.1.1.1","9.255.255.255","11.0.0.0","100.63.255.255","100.128.0.0",
+                "128.0.0.1","169.253.255.255","169.255.0.0","172.15.255.255","172.32.0.0",
+                "192.167.255.255","192.169.0.0","223.255.255.255"};
+            for(int slot=0;slot<2;slot++) {
+                var raw=method.Invoke(target,new object[]{@"C:\Codex\codex.exe",slot,image,arena});
+                var spans=new List<Tuple<string,string,int>>();
+                foreach(Array rules in (System.Collections.IEnumerable)raw) {
+                    Require(Condition(rules,App,0,12)==image,"missing exact image");
+                    Require(Condition(rules,User,0,14)!=IntPtr.Zero,"missing user");
+                    var range=Marshal.PtrToStructure(Condition(rules,Remote,5,258),Nested("Range"));
+                    var protocol=Condition(rules,Protocol,0,1).ToInt32();
+                    int port=protocol==17 ? 0 : Condition(rules,Port,0,2).ToInt32();
+                    Require((protocol==17 && rules.Length==4) ||
+                        (protocol==6 && rules.Length==5 && (port==53 || port==853)),"unexpected restriction");
+                    spans.Add(Tuple.Create(AddressKey(Field(range,"Low"),slot),AddressKey(Field(range,"High"),slot),port));
+                }
+                Action<string,bool> check=(ip,block)=>{
+                    string key=BitConverter.ToString(IPAddress.Parse(ip).GetAddressBytes()).Replace("-","");
+                    int[] ports=spans.Where(t=>String.CompareOrdinal(t.Item1,key)<=0 &&
+                        String.CompareOrdinal(key,t.Item2)<=0).Select(t=>t.Item3).OrderBy(p=>p).ToArray();
+                    Require(ports.SequenceEqual(block ? new[]{0,53,853} : new int[0]),ip);
+                };
+                foreach(string prefix in slot==0 ? new[]{""} : new[]{"::ffff:", "64:ff9b::"}) {
+                    foreach(string ip in local) check(prefix+ip,false);
+                    foreach(string ip in internet) check(prefix+ip,true);
+                }
+                if(slot==1) {
+                    foreach(string ip in new[]{"::","::1","fe80::1","fc00::1","fd12::2","ff02::fb"}) check(ip,false);
+                    check("2001:4860:4860::8888",true);
+                    check("2606:4700:4700::1111",true);
+                }
+            }
+        }
+    }
     static void CheckRules(bool locked, int port) {
         Type group = Nested("Group");
         object target = Activator.CreateInstance(group, IntPtr.Zero, "antigravity", Sid);
@@ -211,6 +261,7 @@ class Probe {
                 }
                 Require(ok==bool.Parse(args[3]),"unexpected update acceptance");
             }
+            else if (args[0] == "network") CheckNetwork();
             else if (args[0] == "rules") CheckRules(bool.Parse(args[1]), int.Parse(args[2]));
             else CheckListeners(args[0] == "core", int.Parse(args[1]));
             return 0;
@@ -241,6 +292,9 @@ class NativeLockTests(unittest.TestCase):
     def probe(self, image, *args):
         subprocess.run([image, *args], cwd=image.parent, check=True, timeout=15,
                        creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def test_network_scope_public_udp_and_dns_only_with_local_exclusions(self):
+        self.probe(self.client, "network")
 
     def test_static_lock_covers_all_destinations_for_app_and_user(self):
         self.probe(self.client, "rules", "true", "0")

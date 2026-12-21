@@ -433,7 +433,75 @@ internal static class AntiWallGuard
             foreach(string path in paths) images.Add(path,GetId(path));
             return BlockTargets(client,main,known.Keys.OrderBy(p=>p,StringComparer.OrdinalIgnoreCase).ToArray());
         }
-        public void Monitor(string client,string main,string[] paths,string descriptor) {
+        // An independent, dynamic deny-only sublayer. No provider, filter or
+        // permit from the persistent guard is created, removed or replaced.
+        // Keep private, shared, link-local, loopback and multicast ranges out
+        // of this policy. IPv4-mapped peers get the same exclusions on V6.
+        static IEnumerable<Range> NetworkRanges(bool ipv6,Arena a) {
+            uint[,] spans={
+                {0x01000000,0x09ffffff}, {0x0b000000,0x643fffff},
+                {0x64800000,0x7effffff}, {0x80000000,0xa9fdffff},
+                {0xa9ff0000,0xac0fffff}, {0xac200000,0xc0a7ffff},
+                {0xc0a90000,0xdfffffff}
+            };
+            foreach(string prefix in ipv6 ? new[]{"::ffff:", "64:ff9b::"} : new[]{""}) {
+                Func<uint,Value> addr=n=>ipv6
+                    ? Address6(prefix+(n>>16).ToString("x")+":"+(n&65535).ToString("x"),a)
+                    : new Value{Type=3,Data=new IntPtr((long)n)};
+                for(int i=0;i<spans.GetLength(0);i++)
+                    yield return new Range{Low=addr(spans[i,0]),High=addr(spans[i,1])};
+            }
+            if(ipv6)
+                yield return new Range{Low=Address6("2000::",a),High=Address6("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",a)};
+        }
+        IEnumerable<Condition[]> NetworkConditions(string path,int slot,IntPtr appId,Arena a) {
+            // The first two conditions are always the verified image and SID.
+            if(appId==IntPtr.Zero || path.StartsWith(SuffixMark,StringComparison.Ordinal))
+                throw new InvalidOperationException("network image");
+            var image=Conditions(slot,appId,a);
+            if(!Locked || image.Length!=2) throw new InvalidOperationException("network scope");
+            foreach(var span in NetworkRanges(slot==1,a)) {
+                var remote=new Condition{Field=Remote,Match=5,Value=new Value{Type=258,Data=a.Struct(span)}};
+                foreach(int port in new[]{0,53,853}) {
+                    var conditions=new List<Condition>(image);
+                    conditions.Add(remote);
+                    conditions.Add(new Condition{Field=Protocol,Value=new Value{Type=1,Data=new IntPtr(port==0 ? 17 : 6)}});
+                    if(port!=0) conditions.Add(new Condition{Field=Port,Value=new Value{Type=2,Data=new IntPtr(port)}});
+                    yield return conditions.ToArray();
+                }
+            }
+        }
+        void ProtectNetwork(IntPtr handle,Guid layer,string[] paths,HashSet<string> covered) {
+            Ok(FwpmTransactionBegin0(handle,0),"network begin");
+            try {
+                using(var a=new Arena()) {
+                    if(covered.Count==0) {
+                        var entry=new Sublayer{Key=layer,Display=new Display{Name=a.Text(label+" / DNS + UDP")},Weight=0x7000};
+                        Ok(FwpmSubLayerAdd0(handle,ref entry,IntPtr.Zero),"network sublayer");
+                    }
+                }
+                int size=Marshal.SizeOf(typeof(Condition));
+                foreach(var path in paths) {
+                    if(!covered.Add(path)) continue;
+                    if(covered.Count>512) throw new InvalidDataException("too many network targets");
+                    using(var a=new Arena()) {
+                        var display=new Display{Name=a.Text("Anti.Wall / DNS + UDP / "+Path.GetFileName(path))};
+                        var conditions=a.Alloc(size*5);
+                        for(int slot=0;slot<2;slot++)
+                            foreach(var rules in NetworkConditions(path,slot,GetId(path),a)) {
+                                for(int i=0;i<rules.Length;i++)
+                                    Marshal.StructureToPtr(rules[i],IntPtr.Add(conditions,i*size),false);
+                                var filter=new Filter{Key=Guid.NewGuid(),Display=display,Layer=Layer(slot),Sublayer=layer,
+                                    Count=(uint)rules.Length,Conditions=conditions,Action=new Action{Type=Block}};
+                                ulong installed;
+                                Ok(FwpmFilterAdd0(handle,ref filter,IntPtr.Zero,out installed),"network block");
+                            }
+                    }
+                }
+                Ok(FwpmTransactionCommit0(handle),"network commit");
+            } catch { FwpmTransactionAbort0(handle); throw; }
+        }
+        public void Monitor(string client,string main,string[] paths,string descriptor,bool networkOnly) {
             if(!Regex.IsMatch(descriptor,@"^[1-9]\d{0,9}-[1-9]\d{0,18}-[0-9a-f]{32}\z"))
                 throw new ArgumentException("lock owner");
             string[] owner=descriptor.Split('-');
@@ -450,10 +518,17 @@ internal static class AntiWallGuard
                 var keys=new List<Guid>();
                 IntPtr handle=IntPtr.Zero;
                 try {
-                    var blocks=Capture(client,main,paths,images);
-                    Configure(blocks,false,true);
+                    string[] blocks=null;
+                    if(networkOnly) Locked=true; // Exact validated paths only, no store suffix match or permits.
+                    else {
+                        blocks=Capture(client,main,paths,images);
+                        Configure(blocks,false,true);
+                    }
                     IntPtr info=arena.Struct(new Session{Flags=1,Timeout=3000});
                     Ok(FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,info,out handle),"listener session");
+                    var covered=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var networkLayer=Guid.NewGuid();
+                    if(networkOnly) ProtectNetwork(handle,networkLayer,paths,covered);
                     int[] previous4=new int[0],previous6=new int[0];
                     int acknowledged=0, fastChecks=0;
                     do {
@@ -474,10 +549,20 @@ internal static class AntiWallGuard
                             // single WFP transaction; failure retains the old set.
                             previous4=previous6=new int[0];
                             if(keys.Count>0) Refresh(handle,images,keys,previous4,previous6);
-                            blocks=Capture(client,next,wanted,images);
-                            Configure(blocks,false,true);
+                            if(networkOnly) ProtectNetwork(handle,networkLayer,wanted,covered);
+                            else {
+                                blocks=Capture(client,next,wanted,images);
+                                Configure(blocks,false,true);
+                            }
                             paths=wanted; main=next;
                             if(ticket!=view.ReadInt32(0)) continue;
+                        }
+                        if(networkOnly) {
+                            if(pid!=0 || created!=0) throw new InvalidDataException("network mode has no port grants");
+                            acknowledged=ticket;
+                            view.Write(24,Environment.TickCount);
+                            view.Write(4,ticket);
+                            continue;
                         }
                         if(fastChecks>0) fastChecks--;
                         int[] v4,v6;
@@ -505,14 +590,15 @@ internal static class AntiWallGuard
 
     public static int Main(string[] args) {
         try {
-            if(args.Length<3 || !new[]{"set","check","remove","lock"}.Contains(args[0]) ||
+            if(args.Length<3 || !new[]{"set","check","remove","lock","network"}.Contains(args[0]) ||
                 !new[]{"antigravity","claude","codex"}.Contains(args[1]) || !Environment.Is64BitProcess)
                 throw new ArgumentException("operation/client/architecture");
             string op=args[0],client=args[1],sid=args[2];
             using(var identity=WindowsIdentity.GetCurrent())
                 if(identity.User==null || identity.User.Value!=sid) throw new ArgumentException("different Windows user");
-            string[] wanted=args.Skip(op=="lock"?4:3).ToArray();
-            if(op=="set" || op=="lock" || wanted.Length>0) wanted=ValidPaths(client,wanted);
+            bool monitor=op=="lock" || op=="network";
+            string[] wanted=args.Skip(monitor?4:3).ToArray();
+            if(op=="set" || monitor || wanted.Length>0) wanted=ValidPaths(client,wanted);
             if(op=="remove" && wanted.Length!=0) throw new ArgumentException("remove takes no image list");
             IntPtr engine; Ok(FwpmEngineOpen0(IntPtr.Zero,10,IntPtr.Zero,IntPtr.Zero,out engine),"engine open");
             try {
@@ -527,7 +613,7 @@ internal static class AntiWallGuard
                         var after=group.Manifest();
                         return after!=null && !group.Locked && manifest.SequenceEqual(after,StringComparer.OrdinalIgnoreCase)?0:3;
                     }
-                    if(op=="lock") group.Monitor(client,args[4],wanted,args[3]);
+                    if(monitor) group.Monitor(client,args[4],wanted,args[3],op=="network");
                     else group.Configure(wanted,op=="remove",false);
                     return 0;
                 }

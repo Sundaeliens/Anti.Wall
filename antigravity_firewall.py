@@ -57,7 +57,7 @@ def _helper():
 
 
 def _arguments(operation, client, sid, paths):
-    if operation not in ("check", "set", "remove", "lock") or client not in ("antigravity", "claude", "codex"):
+    if operation not in ("check", "set", "remove", "lock", "network") or client not in ("antigravity", "claude", "codex"):
         raise ValueError("无效的防直连操作或客户端。")
     if not re.fullmatch(r"S-1-\d+(?:-\d+)+", sid):
         raise ValueError("无效的 Windows 用户标识。")
@@ -69,7 +69,7 @@ def _arguments(operation, client, sid, paths):
                 or any(char in path[2:] for char in '\0\n\r"*?:<>|') or ".." in original.replace("/", "\\").split("\\")):
             raise ValueError("防直连规则需要本机可执行文件的完整路径。")
         targets.setdefault(path.lower(), path)
-    if (operation in ("set", "lock") and not targets) or (operation == "remove" and targets):
+    if (operation in ("set", "lock", "network") and not targets) or (operation == "remove" and targets):
         raise ValueError("防直连操作的程序路径无效。")
     return [operation, client, sid, *targets.values()]
 
@@ -239,9 +239,9 @@ def warm_guard_checks():
 def _run(operation, client, paths=(), *, elevate=False, channel=None):
     image, digest = _helper()
     argv = _arguments(operation, client, _user_sid(), paths)
-    if operation == "lock":
+    if operation in ("lock", "network"):
         if not channel or not re.fullmatch(r"[1-9][0-9]{0,9}-[1-9][0-9]{0,18}-[a-f0-9]{32}", channel):
-            raise ValueError("无效的节点锁会话。")
+            raise ValueError("无效的网络保护会话。")
         argv.insert(3, channel)
     if not elevate:
         if operation != "check":
@@ -309,6 +309,8 @@ class NodeLock:
     """
 
     _PATH_BYTES = 128 * 1024
+    operation = "lock"
+    label = "节点锁"
 
     def __init__(self, client, paths):
         from antigravity_connection_watch import _WindowsTables
@@ -322,11 +324,11 @@ class NodeLock:
         self.error = None
         self.ticket = 0
         self.bound = None
-        self.worker = threading.Thread(target=self._run, name="lock-" + client, daemon=True)
+        self.worker = threading.Thread(target=self._run, name=self.operation + "-" + client, daemon=True)
 
     def _run(self):
         try:
-            _require_ok(_run("lock", self.client, self.paths, elevate=True, channel=self.channel))
+            _require_ok(_run(self.operation, self.client, self.paths, elevate=True, channel=self.channel))
         except Exception as exc:
             self.error = exc
 
@@ -344,10 +346,10 @@ class NodeLock:
         """Revalidate an update in the existing authorized helper, never elevate on a timer."""
         paths = tuple(paths)
         if not self.healthy() or not paths:
-            raise RuntimeError("原节点锁不可用，不能自动刷新。")
-        payload = "\n".join(_arguments("lock", self.client, _user_sid(), paths)[3:]).encode("utf-8")
+            raise RuntimeError(f"{self.label}不可用，不能自动刷新。")
+        payload = "\n".join(_arguments(self.operation, self.client, _user_sid(), paths)[3:]).encode("utf-8")
         if len(payload) > self._PATH_BYTES:
-            raise RuntimeError("更新后的程序列表过长，节点锁未放行。")
+            raise RuntimeError(f"更新后的程序列表过长，{self.label}未完成校验。")
         self._request(process, payload)
         self.paths = paths
 
@@ -381,9 +383,9 @@ class NodeLock:
                 # timeout if the reserved listener belongs to a different PID.
                 deadline = min(deadline, time.monotonic() + 5)
             if time.monotonic() >= deadline:
-                raise GuardError("节点锁未能确认专用端口或授权超时，请重新校验。", 24)
+                raise GuardError(f"{self.label}未能确认规则或授权超时，请重新校验。", 24)
             self.worker.join(0.025)
-        raise self.error or RuntimeError("节点锁助手已退出，请重新校验。")
+        raise self.error or RuntimeError(f"{self.label}助手已退出，请重新校验。")
 
     def close(self):
         if self.shared.closed:
@@ -392,3 +394,9 @@ class NodeLock:
         if self.worker.is_alive():
             self.worker.join(5)
         self.shared.close()
+
+
+class NetworkShield(NodeLock):
+    """Same authenticated lifecycle as a node lock, without persistent rules or grants."""
+    operation = "network"
+    label = "DNS / UDP 保护"

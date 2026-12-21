@@ -518,8 +518,9 @@ class DedicatedCore:
         self._files = files
         self._keys = keys
 
-    def launch(self, *, app_exe=None, launch_mode="chromium", name=None):
+    def launch(self, *, app_exe=None, launch_mode="chromium", name=None, protect_network=False):
         if not self.selected():
             raise RuntimeError("请先选择专用节点。")
         path = configured_app_path(self.client) if app_exe is None else app_exe
-        self.app = launch_client(self.client, path, self.port, launch_mode=launch_mode, name=name)
+        self.app = launch_client(self.client, path, self.port, launch_mode=launch_mode, name=name,
+                                 protect_network=protect_network)

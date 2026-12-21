@@ -290,11 +290,11 @@ class ClientRoutes:
             core.__exit__(None, None, None)
 
     @_serialized
-    def launch(self, client):
+    def launch(self, client, *, protect_network=False):
         if client not in self.cores:
             raise ValueError(f"请先开启 {self._name(client)} 的代理。")
         if client in self._preset_ports:
-            self.cores[client].launch()
+            self.cores[client].launch(protect_network=protect_network)
         else:
             row = self.prefs["applications"][client]
             self.cores[client].launch(app_exe=self.app_path(client), launch_mode=row["launch_mode"], name=row["name"])

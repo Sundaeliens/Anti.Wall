@@ -72,6 +72,14 @@ class _Tcp6(ctypes.Structure):
     ]
 
 
+class _Udp4(ctypes.Structure):
+    _fields_ = [("local", w.DWORD), ("port", w.DWORD), ("pid", w.DWORD)]
+
+
+class _Udp6(ctypes.Structure):
+    _fields_ = [("local", ctypes.c_ubyte * 16), ("scope", w.DWORD), ("port", w.DWORD), ("pid", w.DWORD)]
+
+
 def _bind(dll, name, result, *args):
     function = getattr(dll, name)
     function.argtypes, function.restype = args, result
@@ -96,6 +104,33 @@ class _WindowsTables:
         self.session = self.session_of(os.getpid())
         self.tcp = _bind(iphelper, "GetExtendedTcpTable", w.DWORD, w.LPVOID, ptr(w.DWORD),
                          w.BOOL, w.ULONG, w.DWORD, w.ULONG)
+        self.udp = _bind(iphelper, "GetExtendedUdpTable", w.DWORD, w.LPVOID, ptr(w.DWORD),
+                         w.BOOL, w.ULONG, w.DWORD, w.ULONG)
+
+    def udp_counts(self, identities):
+        """Windows reports bound local sockets, not a remote address or a leak verdict."""
+        with ExitStack() as handles:
+            pids = {pid for pid, born in identities.items() if born and self.pin(pid, handles) == born}
+            if not pids:
+                return None
+            counts = []
+            for family, row in ((socket.AF_INET, _Udp4), (socket.AF_INET6, _Udp6)):
+                size, buffer = w.DWORD(), None
+                for _ in range(5):
+                    error = self.udp(buffer, ctypes.byref(size), False, family, 1, 0)  # UDP_TABLE_OWNER_PID
+                    if error == 122:
+                        buffer = ctypes.create_string_buffer(size.value)
+                        continue
+                    if error:
+                        raise ctypes.WinError(error)
+                    break
+                else:
+                    raise OSError("UDP table changed during sampling")
+                count = w.DWORD.from_buffer(buffer).value
+                if 4 + count * ctypes.sizeof(row) > len(buffer):
+                    raise ValueError("Incomplete UDP table")
+                counts.append(sum(entry.pid in pids for entry in (row * count).from_buffer(buffer, 4)))
+            return tuple(counts)
 
     def processes(self):
         handle = self.snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
@@ -288,6 +323,11 @@ class ConnectionWatch:
         return {client: ConnectionInfo(choice, client in self.connected, self._last_connected.get(client),
                                        self._sampling_failed, alerts.get(client), recovery.get(client, ""))
                 for client, (port, pid, choice) in self._listeners.items()}
+
+    def identities(self, client):
+        if self._sampling_failed:
+            return {}
+        return {pid: born for pid, (key, born) in self._known.items() if key == client}
 
     def alerts(self, *, tun_active):
         # A public socket peer alone cannot identify the outbound node of a TUN flow.

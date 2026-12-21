@@ -19,6 +19,25 @@ _GUI_NAMES = {
 # Remember only clients launched here, across off/on cycles of their listeners.
 _launched = {}
 
+# Block speculative local lookups for service names only. The explicit HTTP
+# proxy receives the hostname in CONNECT. Never map '*' or company domains.
+_SERVICE_NAMES = {
+    "claude": ("claude.ai", "claude.com", "claude.app", "anthropic.com",
+               "claudeusercontent.com", "claudemcpcontent.com"),
+    "codex": ("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "oaistatsig.com",
+              "cdn.openaimerge.com"),
+    "antigravity": ("antigravity.google", "antigravity.google.com", "daily-cloudcode-pa.googleapis.com",
+                    "cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "accounts.google.com",
+                    "aicode.googleapis.com", "jetski-webchannel.googleapis.com", "antigravity-unleash.goog"),
+}
+
+
+def _protected_args(client):
+    rules = [f"MAP {prefix}{host} ~NOTFOUND" for host in _SERVICE_NAMES[client] for prefix in ("", "*.")]
+    return ["--disable-quic", "--dns-prefetch-disable",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--host-resolver-rules=" + ", ".join(rules)]
+
 
 class ClientStillRunning(RuntimeError):
     """An existing desktop image prevented a launch before Popen was called."""
@@ -96,7 +115,7 @@ def app_running(client, configured):
     return _desktop_running(client, configured)
 
 
-def launch_client(client, executable, port, *, launch_mode="chromium", name=None):
+def launch_client(client, executable, port, *, launch_mode="chromium", name=None, protect_network=False):
     name = name or CLIENT_NAMES.get(client, client)
     if launch_mode not in ("env", "chromium"):
         raise ValueError("不支持的代理启动方式。")
@@ -105,7 +124,7 @@ def launch_client(client, executable, port, *, launch_mode="chromium", name=None
     exe = Path(os.path.abspath(executable))
     previous = _launched.get(client)
     if previous and previous[0].poll() is None:
-        if previous[1:] == (exe, port, launch_mode):
+        if previous[1:] == (exe, port, launch_mode, protect_network):
             return previous[0]
         raise RuntimeError(f"{name} 仍在使用先前的启动配置。请保存任务并完全退出，再用新配置启动。")
     if _desktop_running(client, exe):
@@ -116,11 +135,13 @@ def launch_client(client, executable, port, *, launch_mode="chromium", name=None
     args = [str(exe)]
     if launch_mode == "chromium":
         args.append("--proxy-server=" + proxy)
+        if protect_network and client in CLIENT_NAMES:
+            args.extend(_protected_args(client))
     cwd = None if client in CLIENT_NAMES else str(exe.parent)
     process = subprocess.Popen(args, env=env, cwd=cwd)
     try:
         process.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
-        _launched[client] = (process, exe, port, launch_mode)
+        _launched[client] = (process, exe, port, launch_mode, protect_network)
         return process
     raise RuntimeError(f"{name} 启动进程已退出（退出码 {process.returncode}），无法确认它已使用专用代理。")
