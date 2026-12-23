@@ -99,10 +99,18 @@ class GuardTargetTests(unittest.TestCase):
                '<AppExecutionAlias><ExecutionAlias Alias="claude-desktop.exe"/></AppExecutionAlias>'
                '</Extension></Extensions></Application></Applications></Package>')
         manifest.write_text(xml, encoding="utf-8")
-        with patch("antigravity_guard_targets.subprocess.check_output",
+        with patch("antigravity_guard_targets._native_package_path", return_value=None), \
+                patch("antigravity_guard_targets.subprocess.check_output",
                    return_value=json.dumps(str(package)).encode()):
             self.assertEqual(guard_targets("claude", alias), (main, helper, worker))
             self.assertEqual(guard_targets("claude", main), (main, helper, worker))
+            with patch("antigravity_guard_targets._native_package_path", return_value=package), \
+                    patch("antigravity_guard_targets._registered_packages",
+                          side_effect=[{package.name.casefold()}, {"replaced"}]), \
+                    patch("antigravity_guard_targets.subprocess.check_output", side_effect=AssertionError):
+                self.assertEqual(guard_targets("claude", alias), (main, helper, worker))
+                with self.assertRaises(ValueError):
+                    guard_targets("claude", alias)
             manifest.write_text(xml.replace("app/Claude.exe", "../shared/powershell.exe"), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "桌面包"):
                 guard_targets("claude", alias)

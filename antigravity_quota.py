@@ -44,12 +44,12 @@ def parse_header(header):
     return _quota(fields, int(time.time()))
 
 
-def fetch_quota(entry, verge_dir):
+def fetch_quota(entry, verge_dir, *, proxy_port=None, local=False):
     """Read one source. The caller runs this blocking operation off the UI thread."""
     if entry["kind"] == "url":
         # Many providers only emit the usage header for GET. Close immediately
         # after the final response headers, without reading the subscription.
-        with _subscription_response(entry["source"]) as response:
+        with _subscription_response(entry["source"], proxy_port, local=local) as response:
             header = response.headers.get("Subscription-Userinfo")
         return parse_header(header)
     if entry["kind"] != "clash":

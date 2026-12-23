@@ -137,6 +137,7 @@ def _save(path, data):
 
 class SystemProxy:
     def __init__(self, data_dir, routes, journal):
+        self.outbound = None
         self.routes, self.journal = routes, journal
         self.win = WinProxy(data_dir)
         self.settings_file = data_dir / "system-proxy.json"
@@ -215,7 +216,10 @@ class SystemProxy:
             raise RuntimeError("检测到其他系统代理或 PAC。请先关闭它，避免与 TUN 重复代理。")
         processes = collect_process_paths(self.routes)
         with ExitStack() as stack:
+            adapter = self.outbound.acquire() if self.outbound else None
             tun = stack.enter_context(TunSession())
+            if adapter:
+                tun.adapter_id = adapter.key
             if self.win.conflict():
                 raise RuntimeError("等待授权时系统代理发生了变化，已取消开启 TUN。")
             self._configure(tun, settings, self.rules, processes=processes)
@@ -248,7 +252,10 @@ class SystemProxy:
         if not takeover and self.win.conflict():
             raise ProxyConflict("已有系统代理或 PAC，自动接管已暂停。")
         with ExitStack() as stack:
-            core = stack.enter_context(SystemCore(profiles=self.routes.profiles, port=SYSTEM_PORT))
+            candidate = SystemCore(profiles=self.routes.profiles, port=SYSTEM_PORT)
+            if self.outbound and (adapter := self.outbound.acquire()):
+                candidate.interface = adapter.name
+            core = stack.enter_context(candidate)
             self._configure(core, settings, self.rules)
             self.win.enable(SYSTEM_PORT, list(_exceptions(settings)), takeover=takeover)
             stack.callback(self.win.disable)
@@ -261,15 +268,26 @@ class SystemProxy:
             stack.pop_all()
         self.log("已开启 · " + MODES[settings["mode"]])
 
-    def disable(self):
+    def disable(self, *, stop_on_error=False):
         if not self.core:
             return ""
-        restored = self.win.disable()
-        core, self.core = self.core, None
-        core.__exit__(None, None, None)
+        try:
+            restored = self.win.disable()
+        except Exception:
+            if stop_on_error:
+                # Preserve WinProxy's recovery file. A failed Windows settings
+                # restore must not leave a listener using an unverified adapter.
+                self.error = "物理网卡失效，Windows 代理未能恢复。请检查系统代理设置后重启 Anti.Wall。"
+                self._close_core()
+            raise
+        self._close_core()
         info = "已恢复原 Windows 代理设置。" if restored else "Windows 代理设置已变更，保留外部设置。"
         self.log(info)
         return info
+
+    def _close_core(self):
+        core, self.core = self.core, None
+        core.__exit__(None, None, None)
 
     def poll(self):
         if self.core is None and self.tun is None:

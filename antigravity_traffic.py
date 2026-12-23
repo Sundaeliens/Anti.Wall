@@ -1,7 +1,8 @@
 """Daily listener and subscription usage, separate from provider-reported quotas."""
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import copy
 from datetime import date
 from hashlib import sha256
 import json
@@ -13,6 +14,50 @@ from antigravity_settings import atomic_write
 
 SYNC_SECONDS = 600
 SAVE_SECONDS = 30
+DEFAULT_QUOTA = dict(enabled=True, minutes=SYNC_SECONDS // 60, via="system", allow_http=False)
+
+
+def validate_quota(raw):
+    if (not isinstance(raw, dict) or set(raw) != DEFAULT_QUOTA.keys()
+            or type(raw["enabled"]) is not bool or type(raw["allow_http"]) is not bool
+            or type(raw["minutes"]) is not int or not 1 <= raw["minutes"] <= 1440):
+        raise ValueError("额度同步间隔请填写 1 至 1440 分钟的整数。")
+    via = raw["via"]
+    if via not in ("local", "system") and not (
+            isinstance(via, dict) and set(via) == {"subscription", "node"}
+            and all(isinstance(v, str) and v.strip() for v in via.values())):
+        raise ValueError("额度同步方式无效，请重新选择。")
+    return dict(raw)
+
+
+def quota_choice(via, routes):
+    if routes is None:
+        raise ValueError("额度查询节点列表尚未加载。")
+    group = next((e["name"] for e in routes.entries if e["id"] == via["subscription"]), None)
+    if not group or via["node"] not in routes.catalog.get(group, ()):
+        raise ValueError("指定的额度查询节点不可用，未改走其他网络。请在设置中重新选择。")
+    return group, via["node"]
+
+
+def _node_quotas(routes, choice, entries):
+    """One ephemeral listener per batch, never a fallback to a different route."""
+    if all(task.cancelled() for _, task in entries):
+        return
+    try:
+        with routes._download_route(choice) as port:
+            for entry, future in entries:
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    result = fetch_quota(entry, routes.store.verge_dir, proxy_port=port)
+                except Exception:
+                    future.set_exception(ValueError("节点查询额度失败"))
+                else:
+                    future.set_result(result)
+    except Exception:
+        for _, future in entries:
+            if not future.done() and future.set_running_or_notify_cancel():
+                future.set_exception(ValueError("额度查询节点不可用"))
 
 
 def _source_key(entry):
@@ -59,6 +104,18 @@ def _delta(value, before):
 class TrafficMonitor:
     def __init__(self, store):
         self.path = store.data_dir / "traffic.json"
+        self.quota_path = store.data_dir / "quota-sync.json"
+        self.options = DEFAULT_QUOTA.copy()
+        self.routes = None
+        self.quota_error = ""
+        self.sync_notice = ""
+        try:
+            self.options = validate_quota(json.loads(self.quota_path.read_text(encoding="utf-8-sig")))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            self.options["enabled"] = False
+            self.quota_error = "额度设置损坏，已暂停查询。请在「设置 → 额度同步」重新保存。"
         self.verge_dir = store.verge_dir
         self.day = date.today().isoformat()
         self.accounts, self.daily, self.by_subscription = _load(self.path, self.day)
@@ -66,6 +123,7 @@ class TrafficMonitor:
         self.groups = {}
         self.stale = set()
         self.pending = {}
+        self.node_batches = set()
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="subscription-usage")
         self.previous = {}
         self.up = self.down = 0
@@ -120,11 +178,61 @@ class TrafficMonitor:
                     self._accept(key, downloaded[entry["id"]])
         self._save()
 
-    def refresh(self):
-        self.next_sync = time.monotonic() + SYNC_SECONDS
+    def configure(self, data):
+        settings = validate_quota(data)
+        if isinstance(settings["via"], dict) and settings["enabled"]:
+            quota_choice(settings["via"], self.routes)
+        atomic_write(self.quota_path, json.dumps(settings, indent=2, ensure_ascii=False).encode("utf-8"))
+        self.options = settings
+        self.quota_error = ""
+        self.sync_notice = ""
+        self.next_sync = time.monotonic() + settings["minutes"] * 60
+        # Do not start queued requests with the old policy. A request already
+        # on the wire may finish but cannot overwrite a subsequent refresh.
+        for future in self.pending.values():
+            future.cancel()
+        self.pending.clear()
+
+    def using_node(self):
+        # On a settings change requests may already be in flight. Keep the
+        # outbound selector pinned until the temporary listener has exited.
+        self.node_batches = {task for task in self.node_batches if not task.done()}
+        return bool(self.node_batches)
+
+    def refresh(self, *, automatic=False, allow_http=False):
+        if self.quota_error or (automatic and not self.options["enabled"]):
+            return self.quota_error
+        self.next_sync = time.monotonic() + self.options["minutes"] * 60
+        via = self.options["via"]
+        proxied = []
         for key, entry in self.entries.items():
-            if key not in self.pending:
+            if key in self.pending:
+                continue
+            if entry["kind"] != "url":
                 self.pending[key] = self.pool.submit(fetch_quota, dict(entry), self.verge_dir)
+            elif (entry["source"].lower().startswith("http://") and not
+                  (self.options["allow_http"] if automatic else allow_http)):
+                self.stale.add(key)
+            elif isinstance(via, dict):
+                proxied.append((key, dict(entry)))
+            elif via == "local":
+                self.pending[key] = self.pool.submit(fetch_quota, dict(entry), self.verge_dir, local=True)
+            else:
+                self.pending[key] = self.pool.submit(fetch_quota, dict(entry), self.verge_dir)
+        if proxied:
+            routes = copy(self.routes)
+            try:
+                choice = quota_choice(via, routes)
+            except ValueError as exc:
+                self.stale.update(key for key, _ in proxied)
+                return str(exc)
+            tasks = []
+            for key, entry in proxied:
+                self.pending[key] = future = Future()
+                tasks.append((entry, future))
+            self.using_node()
+            self.node_batches.add(self.pool.submit(_node_quotas, routes, choice, tasks))
+        return ""
 
     def _collect(self):
         for key, task in list(self.pending.items()):
@@ -136,6 +244,8 @@ class TrafficMonitor:
             except Exception:
                 # Never forward network exceptions (they may contain the URL).
                 self.stale.add(key)
+                if isinstance(self.options["via"], dict) and self.entries[key]["kind"] == "url":
+                    self.sync_notice = "指定节点查询额度失败，保留缓存，未切换到其他网络。"
             else:
                 self._accept(key, quota)
         if not self.pending:
@@ -182,7 +292,14 @@ class TrafficMonitor:
             self.daily[client] += up + down
             self.dirty = True
 
-    def poll(self, cores, choice):
+    def switched(self, client, core, choice):
+        # DELETE /connections erases per-connection counters. Keep the verified
+        # total at the handoff as the baseline for the next subscription.
+        prior = self.previous.get(client)
+        if prior and prior[0] is core and prior[2] is core.traffic_sample and choice:
+            self.previous[client] = (*prior[:3], self.groups.get(choice[0]))
+
+    def poll(self, cores, choice, *, final=False):
         now = time.monotonic()
         day = date.today().isoformat()
         if self.day != day:
@@ -190,18 +307,23 @@ class TrafficMonitor:
             self.daily.clear()
             self.by_subscription.clear()
             self.dirty = True
+        speed = self.up, self.down
         self.up = self.down = 0
-        for client in self.previous.keys() - cores.keys():
-            del self.previous[client]
+        if not final:
+            for client in self.previous.keys() - cores.keys():
+                del self.previous[client]
         for client, core in cores.items():
             counters = getattr(core, "traffic_sample", None)
             if isinstance(counters, dict):
                 selected = choice(client) if client not in ("system", "tun") else None
                 self._meter(client, core, counters, self.groups.get(selected[0]) if selected else None, now)
+        if final:
+            self.up, self.down = speed
+            return
         if self.pending:
             self._collect()
-        if now >= self.next_sync:
-            self.refresh()
+        if now >= self.next_sync and self.options["enabled"]:
+            self.sync_notice = self.refresh(automatic=True) or self.sync_notice
         if now >= self.next_save:
             self._save()
 
@@ -228,5 +350,7 @@ class TrafficMonitor:
                     last_sync=max((r["updated"] for r in rows if r["updated"]), default=None))
 
     def close(self):
+        for future in self.pending.values():
+            future.cancel()
         self.pool.shutdown(wait=True, cancel_futures=True)
         self._collect()

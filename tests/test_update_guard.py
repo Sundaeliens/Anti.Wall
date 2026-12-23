@@ -66,6 +66,7 @@ class UpdateGuardTests(unittest.TestCase):
         self.api.exit_time.return_value = 100 * _SECOND
         self.api.gone.return_value = False
         self.api.request_close.return_value = True
+        self.running = stack.enter_context(patch("antigravity_reconnect.app_running", return_value=False))
         self.active = {}
 
     def install(self, client, version):
@@ -143,6 +144,90 @@ class UpdateGuardTests(unittest.TestCase):
                 self.assertNotIn(client, self.gate.pins)
                 self.create.assert_called_once()  # no second UAC
         self.clear.assert_not_called()
+        self.warn.assert_not_called()
+
+    def test_locked_tray_waits_hours_and_launches_once_on_original_node(self):
+        lock = self.arm("codex")
+        self.update("codex")
+        self.poll()
+        self.poll()
+        for _ in range(3):
+            self.now.return_value += 7200 * _SECOND
+            self.poll()
+            self.assertIsNone(lock.bound)
+            self.assertIn("codex", self.gate.pins)
+        self.api.request_close.assert_called_once()
+        self.launch.assert_not_called()
+        self.api.gone.return_value = True
+        self.poll()
+        self.poll()
+        self.launch.assert_called_once_with("codex")
+        self.assertIs(lock.bound, self.routes.cores["codex"].process)
+        self.warn.assert_not_called()
+
+    def test_deliberate_manual_launch_after_ordinary_exit_does_not_wait_two_minutes(self):
+        lock = self.arm("codex")
+        self.api.replacement.return_value = None
+        self.poll()
+        self.assertIn("codex", self.gate.pins)
+        self.running.return_value = True
+        with self.assertRaises(ValueError):
+            self.worker.manual_launch("codex", self.paths["codex"])
+        self.assertIsNone(lock.bound)
+        self.running.return_value = False
+        self.worker.manual_launch("codex", self.paths["codex"])
+        self.assertFalse(self.gate.pins)
+        self.assertFalse(self.worker._tracked)
+
+    def test_long_wait_never_grants_a_lingering_process_or_second_launch(self):
+        lock = self.arm("codex")
+        self.update("codex")
+        self.poll()
+        self.poll()
+        self.api.gone.return_value = True
+        self.running.return_value = True
+        self.now.return_value += 400 * _SECOND
+        self.poll()
+        with self.assertRaises(ValueError):
+            self.worker.manual_launch("codex", self.paths["codex"])
+        self.assertIsNone(lock.bound)
+        self.launch.assert_not_called()
+        self.running.return_value = False
+        self.now.return_value += 15 * _SECOND
+        self.poll()
+        self.launch.assert_called_once()
+
+    def test_long_wait_cancelled_when_route_disabled(self):
+        lock = self.arm("claude")
+        self.update("claude")
+        self.poll()
+        self.poll()
+        self.now.return_value += 300 * _SECOND
+        self.poll()
+        self.active.clear()
+        self.api.gone.return_value = True
+        self.poll()
+        self.assertFalse(self.gate.pins)
+        self.assertIsNone(lock.bound)
+        self.launch.assert_not_called()
+
+    def test_busy_background_does_not_reopen_port_on_each_poll(self):
+        lock = self.arm("antigravity")
+        self.update("antigravity")
+        self.poll()
+        self.poll()
+        self.api.gone.return_value = True
+        self.launch.side_effect = [ClientStillRunning(), True]
+        self.poll()
+        count = len(lock.events)
+        with patch("antigravity_reconnect.app_running", side_effect=[True, False]):
+            self.now.return_value += 180 * _SECOND
+            self.poll()
+            self.assertEqual(count, len(lock.events))
+            self.assertIsNone(lock.bound)
+            self.now.return_value += 13 * _SECOND
+            self.poll()
+        self.assertEqual(self.launch.call_count, 2)
         self.warn.assert_not_called()
 
     def test_registered_version_changes_while_old_install_still_exists(self):

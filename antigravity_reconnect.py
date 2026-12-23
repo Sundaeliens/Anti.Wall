@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import time
 
-from antigravity_clients import ClientStillRunning, _GUI_NAMES
+from antigravity_clients import ClientStillRunning, _GUI_NAMES, app_running
 from antigravity_connection_watch import (_CLASH_IMAGES, _WindowsTables, _bind, _owners,
-                                           _public_tcp, _store_alias)
+                                           _public_tcp, _store_alias, _process_role, _EXTERNAL)
 from antigravity_guard_targets import same_install as _same_install
 
 
@@ -72,6 +72,7 @@ class _Launch:
     close_sent: int = 0
     reminded: bool = False
     retry_until: int = 0
+    long_wait: bool = False
     pending_reason: str = ""
     ambiguous_since: int = 0
 
@@ -234,17 +235,25 @@ class _Windows(_WindowsTables):
                 proxies = {p for p, (_, name) in rows.items()
                            if name.lower() in _CLASH_IMAGES or name.lower() == "antiwall.core.exe"}
                 sockets = self.connections(pids, proxies | {core_pid}, peers, established_only=True)
-                proxied = any(str(address) == "127.0.0.1" and remote == port and peer == core_pid
-                              for (_, address, remote), peer in peers.items())
+                # A tool started by a client is neither proof of a successful
+                # reattach nor a reason to close its parent's desktop window.
+                outside_tools = {p for p in {k[0] for k in peers} | {k[0] for k in sockets or ()}
+                                 if p in pids and _process_role(self, p, rows, pids, {pid}, {client: image})
+                                 == _EXTERNAL}
+                proxied = any(p not in outside_tools and str(address) == "127.0.0.1"
+                              and remote == port and peer == core_pid
+                              for (p, address, remote), peer in peers.items())
                 if not updated and not proxied:
                     # A brief request during startup can end before the Hub is stable.
                     # Carry it only for this same process, and prefer a recovered proxy.
                     previous = tracked.candidate
                     if previous and (previous.pid, previous.born) == (pid, born):
                         outside = previous.outside
-                    if not outside and any(peer != core_pid and peer in proxies for peer in peers.values()):
+                    if not outside and any(key[0] not in outside_tools and peer != core_pid and peer in proxies
+                                           for key, peer in peers.items()):
                         outside = "其他本地代理"
-                    if not outside and any(_public_tcp(address) for _, address, _ in sockets):
+                    if not outside and any(p not in outside_tools and _public_tcp(address)
+                                           for p, address, _ in sockets or ()):
                         outside = "公网 TCP"
                     if not outside:
                         tracked.pending_reason = _IDLE_RESTART
@@ -374,6 +383,17 @@ class AutoReconnect:
             elif tracked.candidate:
                 states[client] = "等待窗口就绪"
         return states
+
+    def manual_launch(self, client, path):
+        """A normal exit can be followed by a deliberate start during observation."""
+        if self._gate is None or client not in self._gate.pins:
+            return
+        tracked = self._tracked.get(client)
+        if (not tracked or tracked.candidate or tracked.pending_reason or tracked.close_sent
+                or not path or app_running(client, Path(path))):
+            raise ValueError("正在等待原节点接回，请先完全退出客户端。关闭代理开关可取消接回。")
+        self._gate.verify(client)
+        self.forget(client)
 
     def track(self, client, process, path):
         if client not in _GUI_NAMES or not process or not path:
@@ -511,11 +531,18 @@ class AutoReconnect:
         # Post WM_CLOSE only once. A dialog, a tray setting, or a user declining
         # to close must not cause repeated close requests or forced termination.
         elapsed = now - tracked.close_sent
+        pinned = self._gate is not None and client in self._gate.pins
         if elapsed > _EXIT_LIMIT or (tracked.retry_until and now > tracked.retry_until):
-            self._stop(client, notify, "自动接回等待超时。请保存工作、完全退出客户端，再点「启动」。")
+            if not pinned:
+                self._stop(client, notify, "自动接回等待超时。请保存工作、完全退出客户端，再点「启动」。")
+                return
+            if not tracked.long_wait:
+                tracked.long_wait = True
+                notify(client, "更新进程仍未完全退出，保留断网保护并持续等待。关闭该应用代理可取消接回。")
+        if pinned and tracked.retry_until and now < tracked.retry_until:
             return
         if not self._api.gone(tracked.candidate):
-            if route[0]:
+            if route[0] and not tracked.long_wait:
                 current = self._api.replacement(client, tracked, route)
                 if (current and current.proxied and current.pid == tracked.candidate.pid
                         and current.born == tracked.candidate.born):
@@ -527,7 +554,14 @@ class AutoReconnect:
             return
         if not route[0]:
             return
-        if self._gate is not None and client in self._gate.pins:
+        if pinned:
+            # Check before the first grant as well as after a launch refusal.
+            # A tray process can survive the window even without a long wait.
+            if app_running(client, Path(route[0])):
+                if not tracked.retry_until:
+                    notify(client, "主进程已退出，正在等待同名后台程序退出。")
+                tracked.retry_until = now + _HELPER_GRACE
+                return
             if not self._gate.prepare(client, image=tracked.candidate.image):
                 return
         elif prepare(client) is False:
@@ -536,13 +570,15 @@ class AutoReconnect:
             if launch(client) is False:
                 return  # A failed launch tracker already notified and isolated this client.
         except ClientStillRunning:
-            if self._gate is not None and client in self._gate.pins:
+            if pinned:
                 self._gate.protection.bind(client, None)
             # The desktop's helpers sometimes outlive the GUI. Only retry a
             # proven pre-launch refusal, never an ambiguous Popen failure.
             if not tracked.retry_until:
                 tracked.retry_until = _now() + _HELPER_GRACE
                 notify(client, "主进程已退出，正在等待同名后台程序退出。")
+            elif pinned:
+                tracked.retry_until = _now() + _HELPER_GRACE
             return
         if self._tracked.get(client) is tracked:  # launch normally registers its own process.
             self.forget(client)

@@ -282,6 +282,7 @@ def _run(sock, *, service=False):
     # EOF is a shutdown signal if the parent process exits abnormally.
     with ExitStack() as stack:
         core = None
+        bound_adapter = None
         while True:
             if not select.select([sock], [], [], 2)[0]:
                 if core and core.process.poll() is not None:
@@ -306,9 +307,20 @@ def _run(sock, *, service=False):
                                 _send(sock, {"error": "服务接收订阅失败，已关闭本次连接。"})
                                 return
                         profiles, settings, rules, choices, processes, image = _decode_plan(request, cache)
+                        adapter = None
+                        if "outbound_adapter" in request:
+                            from antigravity_outbound import resolve_adapter
+                            if not request["outbound_adapter"]:
+                                raise ValueError("TUN 物理网卡标识无效。")
+                            adapter = resolve_adapter(request["outbound_adapter"])
                         new = core is None
                         if new:
-                            core = stack.enter_context(TunCore(profiles=profiles))
+                            candidate = TunCore(profiles=profiles)
+                            candidate.interface = adapter.name if adapter else ""
+                            core = stack.enter_context(candidate)
+                            bound_adapter = adapter
+                        elif adapter != bound_adapter:
+                            raise ValueError("本次 TUN 会话的物理网卡不可更换。")
                         core.configure(profiles, settings, rules, choices,
                                        tun_apps=processes, internal_image=image)
                     if new:
@@ -362,6 +374,7 @@ class TunSession:
         self.service = False
         self.active = False
         self._last = None
+        self.adapter_id = ""
         self.traffic_sample = None
 
     def __enter__(self):
@@ -420,6 +433,8 @@ class TunSession:
         plan = dict(files={k: Path(p).stem for k, p in profiles.items()},
                     settings=settings, rules=rules, choices=choices,
                     processes=tun_apps, internal_image=str(self.image))
+        if self.adapter_id:
+            plan["outbound_adapter"] = self.adapter_id
         if plan != self._last:
             if self.service:
                 self._call("configure", **plan, user_local=os.environ["LOCALAPPDATA"],

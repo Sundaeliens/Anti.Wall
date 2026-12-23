@@ -86,6 +86,42 @@ class WatchTests(unittest.TestCase):
         endpoints.clear()
         self.assertIsNone(poll().last_connected)
 
+    def test_unwatching_a_running_install_is_not_a_process_exit(self):
+        self.process.poll.return_value = 0
+        self.api.matches_image.return_value = True
+        self.sample({"codex": Path("C:/Test/gui.exe")})
+        self.journal.reset_mock()
+        self.sample({})
+        self.assertIn("停止监测", self.journal.event.call_args.args[1])
+        self.assertNotIn("退出", str(self.journal.mock_calls))
+
+    def test_external_tools_stay_visible_but_do_not_override_primary_alert(self):
+        own = (10, ipaddress.ip_address("127.0.0.1"), 17899)
+        remote = ipaddress.ip_address("8.8.8.8")
+        endpoints = {own, (11, remote, 443)}
+        def connections(owners, proxies, peers):
+            peers[own] = 50
+            return endpoints
+        self.api.connections.side_effect = connections
+        self.api.processes.return_value[11] = (10, "Unity.exe")
+        self.sample({"codex": None}, {"codex": 50})
+        info = self.watch.snapshot(tun_active=False, recovery={})["codex"]
+        self.assertEqual(info.alert, RouteAlert("子进程外联", True))
+        self.assertTrue(info.connected)
+        self.assertIn("Unity.exe", info.children[0])
+        self.assertIn("外部子进程", str(self.journal.mock_calls))
+        endpoints.add((10, remote, 443))
+        self.sample({"codex": None}, {"codex": 50})
+        self.assertEqual(self.watch.alerts(tun_active=False)["codex"], RouteAlert("主程序外联"))
+        self.assertTrue(self.watch.alerts(tun_active=True)["codex"].check_only)
+
+    def test_bundled_backend_is_not_downgraded_to_external_tool(self):
+        self.api.processes.return_value[11] = (10, "node_repl.exe")
+        self.api.process_path.return_value = Path("C:/Test/resources/cua_node/bin/node_repl.exe")
+        self.api.connections.return_value = {(11, ipaddress.ip_address("8.8.8.8"), 443)}
+        self.sample({"codex": Path("C:/Test/gui.exe")})
+        self.assertEqual(self.watch.alerts(tun_active=False)["codex"], RouteAlert("内置组件外联"))
+
     def test_parallel_public_and_other_proxy_routes_clear_independently(self):
         loop = ipaddress.ip_address("127.0.0.1")
         own, other = (10, loop, 17899), (11, loop, 17896)
@@ -310,6 +346,9 @@ class WatchTests(unittest.TestCase):
                 # each reverse socket entry to the current process.
                 peers = {}
                 api.connections({process.pid}, {os.getpid()}, peers)
+                reversed_peers = {}
+                api.connections({os.getpid()}, {process.pid}, reversed_peers)
+                self.assertNotIn(process.pid, reversed_peers.values())
                 for host, port, _ in listeners:
                     self.assertEqual(peers[(process.pid, ipaddress.ip_address(host), port)], os.getpid())
                 self.assertTrue(api.matches_image(process.pid, "codex", Path(sys.executable), None))

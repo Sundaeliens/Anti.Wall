@@ -45,6 +45,7 @@ class Endpoint(BaseHTTPRequestHandler):
             self.send_error(500)
         else:
             self.send_response(200)
+            self.send_header("Subscription-Userinfo", "upload=30; download=100; total=1000")
             self.send_header("Content-Length", str(len(self.server.payload)))
             self.end_headers()
             self.wfile.write(self.server.payload)
@@ -81,6 +82,24 @@ class SubscriptionProxyTests(unittest.TestCase):
         self.routes = ClientRoutes(store, ports={k: 0 for k in ("antigravity", "claude", "codex")})
         self.addCleanup(self.routes.close)
         self.routes.load()
+
+    def test_quota_uses_one_isolated_listener_even_with_system_proxy_bypass(self):
+        from antigravity_traffic import DEFAULT_QUOTA, TrafficMonitor
+        meter = TrafficMonitor(self.routes.store)
+        self.addCleanup(meter.close)
+        meter.routes = self.routes
+        meter.subscriptions(self.routes.entries)
+        meter.configure(dict(DEFAULT_QUOTA, via=dict(subscription="seed", node="node"), allow_http=True))
+        with patch.dict(os.environ, {"NO_PROXY": "*"}):
+            meter.refresh(automatic=True)
+            for task in meter.node_batches:
+                task.result(timeout=15)
+            meter._collect()
+        self.assertFalse(meter.using_node())
+        self.assertEqual(meter.snapshot({})["rows"][0]["used"], 130)
+        self.assertEqual(self.node.requests, ["/start", "/next", "/final"])
+        self.assertFalse(self.origin.requests)
+        self.assertFalse(self.routes.cores)
 
     def test_proxy_redirects_add_and_refresh_with_all_clients_off(self):
         routes = self.routes

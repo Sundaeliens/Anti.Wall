@@ -170,6 +170,17 @@ class SystemControllerTests(unittest.TestCase):
         self.assertEqual(self.proxy.rules_file.read_text(encoding="utf-8"), "{")
         self.win.enable.assert_not_called()
 
+    def test_adapter_loss_closes_listener_even_if_windows_cannot_be_restored(self):
+        self.proxy.update("system_apply", self.choice)
+        self.proxy.enable()
+        self.win.disable.side_effect = OSError()
+        with self.assertRaises(OSError):
+            self.proxy.disable(stop_on_error=True)
+        self.core.__exit__.assert_called_once()
+        self.assertFalse(self.proxy.snapshot()["enabled"])
+        self.assertIn("Windows", self.proxy.error)
+        self.win.recover.assert_not_called()
+
     def test_failed_initial_configuration_does_not_change_windows(self):
         self.core.configure.side_effect = RuntimeError("invalid core config")
         with self.assertRaises(RuntimeError):

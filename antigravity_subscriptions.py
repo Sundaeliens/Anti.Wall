@@ -55,6 +55,9 @@ class _SubscriptionRedirect(HTTPRedirectHandler):
     http_error_308 = HTTPRedirectHandler.http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.type == "https" and urlsplit(newurl).scheme.lower() == "http":
+            fp.close()
+            raise ValueError("拒绝将 HTTPS 订阅重定向到明文 HTTP。")
         if code == 308:
             code = 307
         return super().redirect_request(req, fp, code, msg, headers, _request_url(newurl))

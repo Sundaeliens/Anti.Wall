@@ -157,6 +157,57 @@ class ClientRouteTests(unittest.TestCase):
         self.assertEqual(routes.choice("claude"), ("claude", "same-name"))
         self.assertEqual(self.marker("claude"), "claude")
 
+    def test_timeout_after_switch_rolls_back_both_saved_and_real_node(self):
+        routes = self.routes
+        original = ("codex", "same-name")
+        routes.select("codex", original, enable=True)
+        core = routes.cores["codex"]
+        request = core._request
+        switched = []
+        def fail_once(method, path, *args, **kwargs):
+            if method == "DELETE" and path == "/connections" and not switched:
+                switched.append(core.selected())
+                raise TimeoutError("private request")
+            return request(method, path, *args, **kwargs)
+        with patch.object(core, "_request", side_effect=fail_once):
+            with self.assertRaisesRegex(RuntimeError, "已回滚"):
+                routes.select("codex", ("claude", "same-name"))
+        self.assertEqual(switched, [("claude", "same-name")])
+        self.assertEqual(routes.choice("codex"), original)
+        self.assertEqual(core.selected(), original)
+        self.assertEqual(self.marker("codex"), "codex")
+
+    def test_save_failure_after_switch_restores_live_and_persisted_choices(self):
+        routes = self.routes
+        original = ("codex", "same-name")
+        routes.select("codex", original, enable=True)
+        before = routes.prefs_path.read_bytes()
+        with patch("antigravity_routes.atomic_write", side_effect=OSError("full")):
+            with self.assertRaisesRegex(RuntimeError, "已回滚"):
+                routes.select("codex", ("claude", "same-name"))
+        self.assertEqual(routes.prefs_path.read_bytes(), before)
+        self.assertEqual(routes.choice("codex"), original)
+        self.assertEqual(routes.cores["codex"].selected(), original)
+        self.assertEqual(self.marker("codex"), "codex")
+
+    def test_unverified_rollback_stops_only_affected_listener(self):
+        routes = self.routes
+        for app in ("antigravity", "codex"):
+            routes.select(app, (app, "same-name"), enable=True)
+        core = routes.cores["codex"]
+        request = core._request
+        def fail_delete(method, path, *args, **kwargs):
+            if method == "DELETE":
+                raise TimeoutError("private detail")
+            return request(method, path, *args, **kwargs)
+        with patch.object(core, "_request", side_effect=fail_delete):
+            with self.assertRaisesRegex(RuntimeError, "已停止"):
+                routes.select("codex", ("claude", "same-name"))
+        self.assertNotIn("codex", routes.cores)
+        self.assertIsNotNone(core.process.poll())
+        self.assertEqual(routes.choice("codex"), ("codex", "same-name"))
+        self.assertEqual(self.marker("antigravity"), "antigravity")
+
     def test_two_custom_apps_with_other_listeners_and_shared_node_names(self):
         routes = self.routes
         ids = []

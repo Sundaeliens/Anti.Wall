@@ -69,6 +69,9 @@ def read_day(path, day):
     if day < _cutoff() or not path.is_file():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.4)) as db:
+        # The first writer can have created the file but not committed the schema yet.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").fetchone():
+            return []
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute(
             "SELECT * FROM observations WHERE day=? ORDER BY last DESC, id DESC", (day,))]

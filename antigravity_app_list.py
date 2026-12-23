@@ -139,6 +139,10 @@ def _connection_status(enabled, pending, info):
         return "◌ 正在开启", MUTED
     if not enabled:
         return "● 未开启", "#718195"
+    if info.alert and info.children and info.alert.text == "子进程外联":
+        if info.recovery:
+            return f"◌ 接回中 · {info.recovery}", "#9b5312"
+        return ("● 已连接 · 子进程外联" if info.connected else "● 子进程外联"), "#9b5312"
     if info.alert:
         return f"● {info.alert.text}", "#9b5312" if info.alert.check_only else "#b42318"
     if info.recovery:
@@ -231,7 +235,10 @@ class _AppRow(tk.Frame):
                 lines.append(f"最近观察到专用连接    {stamp}")
             else:
                 lines.append("本次尚未观察到专用连接。")
-            if info.alert:
+            if info.children:
+                lines.append("外部子进程    " + "、".join(info.children[:5]))
+                lines.append("子进程外联不代表主程序直连。可在连接日志中按进程名核对。")
+            if info.alert and info.alert.text != "子进程外联":
                 lines.append("发现专用端口以外的连接，请查看连接日志核对代理链。")
             lines.append("\n这里仅检查应用与本机专用端口的连接。\n出口 IP 和目标服务可用性需另行确认。")
         messagebox.showinfo(f"{self.name['text']} · 连接详情", "\n".join(lines), parent=self.winfo_toplevel())
@@ -263,6 +270,8 @@ class _AppRow(tk.Frame):
         self.enabled, self.port, self.choice = enabled, port, choice
         self.observation = observed if enabled and observed and observed.choice == choice else ConnectionInfo()
         self.status_text, color = _connection_status(enabled, pending, self.observation)
+        if state.get("isolated") and not enabled and not pending:
+            self.status_text, color = "● 已停止放行 · 待校验", "#b42318"
         signature = (enabled, node, name, path, selected, available, self.status_text, color)
         if self.signature == signature:
             return

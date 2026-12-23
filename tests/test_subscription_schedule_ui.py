@@ -4,7 +4,7 @@ from datetime import datetime
 import gc
 import tkinter as tk
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from antigravity_node_picker import configure_theme
 from antigravity_subscription_dialog import ScheduleDialog, SubscriptionDialog
@@ -41,6 +41,19 @@ class ScheduleDialogTests(unittest.TestCase):
         self.dialog.schedule_button.invoke()
         self.root.update()
         return next(c for c in self.dialog.winfo_children() if isinstance(c, ScheduleDialog))
+
+    def test_http_warning_before_manual_download_without_exposing_token(self):
+        self.dialog._new()
+        self.dialog.name.set("测试")
+        self.dialog.address.set("HTTP://origin.invalid/?token=SECRET")
+        self.assertIn("明文", self.dialog.info.cget("text"))
+        with patch("antigravity_subscription_dialog.messagebox.askyesno", return_value=False) as question:
+            self.dialog._save()
+        question.assert_called_once()
+        self.assertNotIn("SECRET", str(question.call_args))
+        self.submit.assert_not_called()
+        self.dialog.address.set("https://origin.invalid/")
+        self.assertNotIn("明文", self.dialog.info.cget("text"))
 
     def test_daily_save_preserves_unsaved_details_and_restores_grab(self):
         self.dialog.name.set("editing")

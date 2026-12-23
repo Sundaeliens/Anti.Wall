@@ -124,7 +124,7 @@ def _available_port(port):
         return probe.getsockname()[1]
 
 
-def _configuration(routes, proxy_port, control_port, token, client):
+def _configuration(routes, proxy_port, control_port, token, client, interface=""):
     # Mihomo reads each local subscription itself. Prefix names *before*
     # selection so two providers can safely publish the same node name.
     providers = {
@@ -133,6 +133,11 @@ def _configuration(routes, proxy_port, control_port, token, client):
         for key, path in routes.items()
     }
     group = CLIENT_NAMES.get(client, client) + " pinned exit"
+    if interface:
+        # Bind subscription adapters only. Never bind DIRECT, LAN exceptions,
+        # TUN's local control channel, or the Windows network stack itself.
+        for provider in providers.values():
+            provider["override"]["interface-name"] = interface
     options = {
         "mode": "rule",
         "log-level": "silent",
@@ -214,6 +219,7 @@ class DedicatedCore:
             self.core_source = Path(os.environ["ProgramFiles"]) / "Clash Verge" / "verge-mihomo.exe"
         self.port = port
         self.client = client
+        self.interface = ""
         self.group_url = "/proxies/" + quote(CLIENT_NAMES.get(client, client) + " pinned exit", safe="")
         self.token = secrets.token_urlsafe(32)
         self.job = self.process = self.workdir = self.app = None
@@ -330,7 +336,7 @@ class DedicatedCore:
         return files
 
     def _config(self, routes):
-        return _configuration(routes, self.port, self.control_port, self.token, self.client)
+        return _configuration(routes, self.port, self.control_port, self.token, self.client, self.interface)
 
     def _replace_preview(self, new):
         previous, self._preview = self._preview, new
@@ -458,6 +464,27 @@ class DedicatedCore:
             self._set_selection(target)
             self._request("DELETE", "/connections")
 
+    def checkpoint(self):
+        # These maps are replaced, not mutated. Keep the core's own file
+        # snapshots: an automatic update may have pruned the original cache.
+        return self.profiles, self._keys, self._files, self._running_routes
+
+    def restore_selection(self, checkpoint, choice, *, reload=False):
+        profiles, keys, files, running = checkpoint
+        group, node = choice
+        target = keys[group] + " | " + node
+        if reload or self._running_routes is not running or self._files is not files:
+            routes = {keys[name]: path for name, path in files.items()}
+            self._request("PUT", "/configs?force=true", {"payload": self._config(routes)}, timeout=10)
+            self._replace_preview(None)
+            self.profiles, self._keys, self._files, self._running_routes = profiles, keys, files, routes
+        self._set_selection(target)
+        # Even if the original PUT timed out it could have taken effect.
+        # Close any transient connections before reporting rollback success.
+        self._request("DELETE", "/connections")
+        if self.selected() != choice or not self._owns_listener():
+            raise RuntimeError("无法核实回滚后的节点或监听端口。")
+
     def _activate(self, routes, keys, desired):
         previous = self._request("GET", self.group_url)["now"]
         try:
@@ -505,7 +532,9 @@ class DedicatedCore:
             # active provider remains intact, keep it serving the fixed client
             # port and browse/test the candidate in a private temporary core.
             if sep and key in routes and routes[key] == self._running_routes.get(key):
-                preview = DedicatedCore(profiles=files, port=0, client=self.client).__enter__()
+                preview = DedicatedCore(profiles=files, port=0, client=self.client)
+                preview.interface = self.interface
+                preview.__enter__()
             elif sep and files:
                 # Invalid edits to an active provider must leave its connection
                 # intact. Provider initialisation follows config parsing.

@@ -27,7 +27,7 @@ from antigravity_guard import ClientProtection
 from antigravity_log_view import LogView
 from antigravity_reconnect import AutoReconnect, RecoveryGate
 from antigravity_route_log import LOG_FILENAME, RouteJournal
-from antigravity_routes import CLIENT_PORTS, ClientRoutes, groups_for_node
+from antigravity_routes import CLIENT_PORTS, ClientRoutes, NodeSwitchError, groups_for_node
 from antigravity_subscription_dialog import SubscriptionDialog
 from antigravity_subscription_update import SubscriptionBatch, UpdateSchedule, save_schedule
 from antigravity_system import DEFAULT_SETTINGS, SYSTEM_PORT, SystemProxy, ProxyConflict
@@ -38,6 +38,8 @@ from antigravity_traffic_panel import TrafficPanel
 from antigravity_tray import TrayIcon, restore_existing, set_taskbar_identity
 from antigravity_tun_session import TunHandshakeError
 from antigravity_service_panel import ServicePanel
+from antigravity_options_panel import OutboundPanel, QuotaPanel
+from antigravity_outbound import Outbound
 import antigravity_tun_service as tun_service
 
 
@@ -96,7 +98,7 @@ def acquire_window_lock():
     return lambda: kernel.CloseHandle(handle)
 
 
-def probe_batch(profiles, events, choices, stopping):
+def probe_batch(profiles, events, choices, stopping, outbound=None):
     from antigravity_node_core import DedicatedCore
 
     def probe(choice):
@@ -115,7 +117,10 @@ def probe_batch(profiles, events, choices, stopping):
     try:
         # Probes use a temporary listener, so toggling any desktop's switch
         # during a batch cannot interrupt it or route probes through that app.
-        with DedicatedCore(profiles=profiles, port=0) as core:
+        temporary = DedicatedCore(profiles=profiles, port=0)
+        if outbound and (adapter := outbound.acquire(temporary=True)):
+            temporary.interface = adapter.name
+        with temporary as core:
             with ThreadPoolExecutor(max_workers=6, thread_name_prefix="latency") as workers:
                 for _ in workers.map(probe, choices):
                     pass
@@ -133,6 +138,9 @@ def serve(commands, events):
     journal = RouteJournal(store.data_dir)
     traffic = TrafficMonitor(store)
     system = SystemProxy(store.data_dir, routes, journal)
+    outbound = routes.outbound = system.outbound = Outbound(store.data_dir)
+    reported_adapter = None
+    traffic.routes = routes
     watch = ConnectionWatch()
     watch_paths = {}
     app_names = dict(CLIENT_NAMES)
@@ -166,6 +174,25 @@ def serve(commands, events):
 
     def push_traffic():
         events.put(("traffic", traffic.snapshot(app_names)))
+
+    def settle(clients=(), *, shared=False):
+        # Take one last snapshot before the core clears its connection table.
+        # Never delay an emergency isolation or launch a fresh quota request.
+        targets = {c: routes.cores[c] for c in clients if c in routes.cores}
+        if shared and system.core:
+            targets["system"] = system.core
+        if shared and system.tun:
+            targets["tun"] = system.tun
+        if targets:
+            try:
+                journal.poll(targets, final=True)
+                traffic.poll(targets, routes.choice, final=True)
+            except Exception as exc:
+                journal.event(None, "切换前流量采样失败", detail=type(exc).__name__)
+
+    def push_options(message=""):
+        events.put(("options_snapshot", outbound.options, traffic.options,
+                    outbound.bound.name if outbound.bound else "", message))
 
     def new_batch():
         return SubscriptionBatch(routes, system.choice(system.settings))
@@ -210,6 +237,7 @@ def serve(commands, events):
         if locked:
             reconnect.forget(client)
             protection.isolate(client)
+            routes.isolated.add(client)
             try:
                 # End existing tunnels too. Leave the saved node and all other
                 # applications alone; never substitute system/DIRECT here.
@@ -264,7 +292,41 @@ def serve(commands, events):
             except (ValueError, OSError):
                 path = None  # An installer may be between files.
             active[client] = path, routes.ports[client], process.pid
+            if path:
+                watch_paths[client] = path
         reconnect.poll(active, gate.prepare, launch, notify)
+
+    def check_outbound():
+        nonlocal reported_adapter
+        running = bool(routes.cores or system.core or system.tun)
+        message, stop = outbound.poll(running)
+        if outbound.bound != reported_adapter:
+            reported_adapter = outbound.bound
+            if reported_adapter:
+                journal.event(None, "代理节点已指定物理网卡出口")
+            push_options()
+        if message:
+            journal.event(None, message)
+            events.put(("reconnect_notice", message))
+        if not stop:
+            return
+        for client in list(routes.cores):
+            reconnect.forget(client)
+            try:
+                protection.bind(client, None)
+            except Exception:
+                journal.event(client, "网卡失效，撤销节点临时放行时校验失败")
+            try:
+                routes.disable(client)
+            except Exception:
+                journal.event(client, "网卡失效，关闭应用代理失败")
+        for name, disable in (("tun", system.disable_tun), ("system", lambda: system.disable(stop_on_error=True))):
+            try:
+                disable()
+            except Exception:
+                journal.event(name, "网卡失效，关闭共享代理失败，请检查网络设置")
+        events.put(("state", routes.states(), system.error or "物理网卡已失效，请检查网络出口后重新开启。"))
+        push_system(system.error)
 
     try:
         journal.set_app_names(dict(app_names, system="系统代理", tun="TUN 虚拟网卡"))
@@ -292,6 +354,11 @@ def serve(commands, events):
                 notice = f"系统代理未开启。{exc}"
                 system.log("启动时未开启系统代理 · " + type(exc).__name__)
         events.put(ready)
+        push_options()
+        for error in (outbound.error, traffic.quota_error):
+            if error:
+                journal.event(None, error)
+                events.put(("reconnect_notice", error))
         events.put(("domain_enabled", domains.enabled))
         push_system(notice)
         catalog_loaded = ready[0] == "ready"
@@ -301,6 +368,7 @@ def serve(commands, events):
             journal.event(None, schedule.error)
             events.put(("reconnect_notice", schedule.error))
         while True:
+            check_outbound()
             try:
                 update = system.poll()
                 if update:
@@ -314,6 +382,10 @@ def serve(commands, events):
                 sampling["tun"] = system.tun
             if journal.poll(sampling):
                 traffic.poll(sampling, routes.choice)
+                if traffic.sync_notice:
+                    journal.event(None, traffic.sync_notice)
+                    events.put(("reconnect_notice", traffic.sync_notice))
+                    traffic.sync_notice = ""
                 push_traffic()
             for client in watch_paths.keys() - routes.cores.keys():
                 del watch_paths[client]
@@ -373,6 +445,7 @@ def serve(commands, events):
                     sync_system()
                 continue
             if command == "close":
+                settle(routes.cores, shared=True)
                 break
             try:
                 if command == "network_view":
@@ -396,8 +469,23 @@ def serve(commands, events):
                     else:
                         error = ""
                     events.put(("network_saved", client, network.states(), error))
+                elif command in ("outbound_options", "quota_options"):
+                    if command == "outbound_options":
+                        running = bool(routes.cores or system.core or system.tun or job
+                                       or (probe and not probe.done()) or traffic.using_node())
+                        outbound.save(data, running=running)
+                        message = "网络出口设置已保存。"
+                    else:
+                        traffic.configure(data)
+                        push_traffic()
+                        message = "额度同步设置已保存。"
+                    journal.event(None, message)
+                    push_options(message)
                 elif command == "refresh_traffic":
-                    traffic.refresh()
+                    error = traffic.refresh(allow_http=bool(data))
+                    if error:
+                        journal.event(None, error)
+                        events.put(("reconnect_notice", error))
                     push_traffic()
                 elif command == "domain_enable":
                     domains.set_enabled(data)
@@ -413,13 +501,16 @@ def serve(commands, events):
                     system.enable(choice=choice, takeover=takeover)
                     push_system("系统代理已开启。", True)
                 elif command == "system_disable":
+                    settle(shared=True)
                     push_system(system.disable() or "系统代理已关闭。", True)
                 elif command == "tun_enable":
                     system.enable_tun(choice=data)
                     push_system("TUN 已开启，应用专用节点优先。", True)
                 elif command == "tun_disable":
+                    settle(shared=True)
                     push_system(system.disable_tun(), True)
                 elif command in ("system_apply", "system_mode", "save_rules", "system_options"):
+                    settle(shared=True)
                     push_system(system.update(command, data), True)
                 elif command == "manage":
                     events.put(("manager", routes.entries, store.imports(), schedule.settings, store.data_dir))
@@ -458,8 +549,13 @@ def serve(commands, events):
                         reconnect.forget(data)
                     elif command == "protection_set":
                         client, guard, locked, auto = data
+                        if client in gate.pins:
+                            raise ValueError("正在保护原节点，修改防直连前请先关闭该应用的代理开关。")
                         core = routes.cores.get(client)
                         protection.configure(client, guard, locked, auto, core.process if core else None)
+                        if client in routes.isolated and not locked:
+                            routes.isolated.discard(client)
+                            events.put(("state", routes.states(), ""))
                         track_update(client)
                     events.put(("protection", protection.states(), "", command))
                 elif command == "save":
@@ -479,6 +575,9 @@ def serve(commands, events):
                     command = "save"
                     prepared = future.result()
                     previous = routes.states()
+                    if gate.pins:
+                        raise ValueError("正在等待原节点接回，暂不重载订阅。请在接回后再保存。")
+                    settle(routes.cores, shared=True)
                     renames = routes.apply_subscriptions(prepared)
                     catalog_loaded = True
                     for client, state in routes.states().items():
@@ -490,12 +589,12 @@ def serve(commands, events):
                     push_traffic()
                     sync_system()
                 elif command == "probe":
-                    probe = batch.submit(probe_batch, dict(routes.profiles), events, tuple(data), stopping)
+                    probe = batch.submit(probe_batch, dict(routes.profiles), events, tuple(data), stopping, outbound)
                 else:
                     detail = None
                     if command in ("apply", "enable"):
                         client, choice = data
-                        if client in gate.pins and choice and choice != routes.choice(client):
+                        if client in gate.pins:
                             raise ValueError("正在等待原节点接回。若要更换节点，请先关闭该应用的代理开关。")
                         if command == "enable":
                             started = perf_counter()
@@ -504,7 +603,12 @@ def serve(commands, events):
                                 protection.ensure(client, core.process if core else None)
                                 network.ensure(client, interactive=True)
                             guard_done = perf_counter()
+                        previous_core = routes.cores.get(client)
+                        if previous_core:
+                            settle((client,), shared=True)
                         routes.select(client, choice, enable=command == "enable")
+                        if previous_core:
+                            traffic.switched(client, previous_core, routes.choice(client))
                         if command == "enable":
                             if client in protection.locks:
                                 try:
@@ -522,6 +626,7 @@ def serve(commands, events):
                         action = "代理开启" if command == "enable" else "应用节点"
                     elif command == "disable":
                         client = data
+                        settle((client,), shared=True)
                         reconnect.forget(client)
                         if client in protection.auto:
                             detail = "已取消本次自动接回跟踪。下次请通过「启动」重新建立跟踪。"
@@ -533,6 +638,8 @@ def serve(commands, events):
                         notice = "专用端口已关闭。"
                     elif command == "launch":
                         client = data
+                        if client in gate.pins:
+                            reconnect.manual_launch(client, routes.app_path(client))
                         if client in CLIENT_NAMES:
                             core = routes.cores.get(client)
                             protection.ensure(client, core.process if core else None)
@@ -561,7 +668,7 @@ def serve(commands, events):
                 target = target if isinstance(target, str) and target in routes.ports else None
                 if command in ("tun_enable", "tun_disable"):
                     target = "tun"
-                detail = str(exc) if isinstance(exc, TunHandshakeError) else type(exc).__name__
+                detail = str(exc) if isinstance(exc, (TunHandshakeError, NodeSwitchError)) else type(exc).__name__
                 journal.event(target, "操作失败", port=routes.ports.get(target),
                               detail=f"{command} ({detail})")
                 if command in ("guard_on", "guard_off", "protection_set"):
@@ -606,6 +713,7 @@ def serve(commands, events):
                 journal.event(client, "工具退出，关闭代理", port=routes.ports[client], choice=routes.choice(client))
             routes.close()
         finally:
+            journal.flush()
             try:
                 domains.close()
                 checks.close()
@@ -711,7 +819,8 @@ def configure_theme(root):
 
 
 class SettingsDialog(tk.Toplevel):
-    def __init__(self, owner, submit, state, focus_client=None, *, on_change):
+    def __init__(self, owner, submit, state, focus_client=None, *, on_change, options=None,
+                 subscriptions=(), catalog=None):
         super().__init__(owner)
         self.iconbitmap(str(ICON_PATH))
         self.title("设置")
@@ -760,6 +869,13 @@ class SettingsDialog(tk.Toplevel):
         self.options = SystemOptions(self.tabs, state)
         self.saved_options = self.options.values()
         self.tabs.add(self.options, text="系统代理与内网", state="disabled" if state.get("error") else "normal")
+        interface, quota, current = options or (None, None, "")
+        self.outbound = OutboundPanel(self.tabs, interface, current)
+        self.quota = QuotaPanel(self.tabs, quota, subscriptions, catalog or {})
+        self.tabs.add(self.outbound, text="网络出口")
+        self.tabs.add(self.quota, text="额度同步")
+        self.pages = {"outbound_options": self.outbound, "quota_options": self.quota}
+        self.saved_pages = {k: page.values() for k, page in self.pages.items()}
         ttk.Label(self, textvariable=self.notice, style="Muted.TLabel", wraplength=560).pack(
             fill="x", padx=16, pady=(5, 0))
         actions = ttk.Frame(self)
@@ -780,7 +896,8 @@ class SettingsDialog(tk.Toplevel):
     def dismiss(self):
         if self.service_panel.busy or self.pending:
             return False
-        if self.path_values() != self.saved_paths or self.options.values() != self.saved_options:
+        if (self.path_values() != self.saved_paths or self.options.values() != self.saved_options
+                or any(page.values() != self.saved_pages[k] for k, page in self.pages.items())):
             if not messagebox.askyesno("关闭设置", "仍有未保存的更改，确定放弃并关闭吗？",
                                        parent=self, default=messagebox.NO):
                 return False
@@ -806,13 +923,26 @@ class SettingsDialog(tk.Toplevel):
         return {client: field.get().strip() for client, field in self.paths.items()}
 
     def update_save_button(self, event=None):
-        options = self.tabs.select() == str(self.options)
+        options = self.tabs.index("current") != 0
         self.save_button.configure(text="保存选项" if options else "保存路径",
                                    state="disabled" if self.pending else "normal")
 
     def save(self):
         if self.pending:
             return
+        for command, page in self.pages.items():
+            if self.tabs.select() == str(page):
+                try:
+                    values = page.validated() if page is self.quota else page.values()
+                except ValueError as exc:
+                    self.notice.set(str(exc))
+                    return
+                self.pending = command
+                self.submitted_page = page.values()
+                self.notice.set("正在保存选项…")
+                self.update_save_button()
+                self.submit(self.pending, values, self.notice.get())
+                return
         if self.tabs.select() == str(self.options):
             self.pending = "system_options"
             self.submitted_options = self.options.values()
@@ -836,7 +966,11 @@ class SettingsDialog(tk.Toplevel):
     def finish_save(self, error=""):
         if not self.pending:
             return
-        if self.pending == "refresh_paths":
+        if self.pending in self.pages:
+            if not error:
+                self.saved_pages[self.pending] = self.submitted_page
+            self.notice.set(error or "选项已保存。")
+        elif self.pending == "refresh_paths":
             self.notice.set(f"路径已保存，更新失败。{error}" if error else "应用路径已保存。")
         else:
             if not error:
@@ -957,6 +1091,8 @@ class Picker:
         self.states = {c: {"enabled": False, "choice": None, "port": port} for c, port in CLIENT_PORTS.items()}
         self.candidates = {}
         self.catalog = {}
+        self.subscription_labels = []
+        self.extra_options = None
         self.results = {}
         self.rows = {}
         self.waiting = set()
@@ -1096,7 +1232,7 @@ class Picker:
         toolbar.grid_configure(pady=(0, 4))
         buttons.grid_configure(pady=(4, 0))
         footer.grid_configure(pady=(4, 0))
-        self.traffic = TrafficPanel(frame, lambda: self.commands.put(("refresh_traffic", None)))
+        self.traffic = TrafficPanel(frame, self.refresh_quotas)
         self.traffic.grid(row=4, column=0, sticky="ew", pady=(5, 0))
         root.update_idletasks()
         # Leave room for the table header and at least two selectable nodes.
@@ -1263,6 +1399,13 @@ class Picker:
             return
         self.send("protection", None, "正在读取防直连设置…")
 
+    def refresh_quotas(self):
+        plain = sum(e["http"] for e in self.subscription_labels)
+        allow = plain and messagebox.askyesno("同步订阅额度",
+            f"有 {plain} 个 HTTP 订阅，查询时可能明文传输令牌。\n是否包含这些订阅？选「否」只同步其余额度。",
+            parent=self.root, default=messagebox.NO)
+        self.commands.put(("refresh_traffic", bool(allow)))
+
     def settings(self, focus_client=None):
         if self.dialog and self.dialog.winfo_exists():
             self.dialog.lift()
@@ -1270,6 +1413,8 @@ class Picker:
         if not (self.closing or self.busy):
             self.dialog = SettingsDialog(
                 self.root, self.send, self.system, focus_client,
+                options=getattr(self, "extra_options", None),
+                subscriptions=getattr(self, "subscription_labels", ()), catalog=getattr(self, "catalog", {}),
                 on_change=lambda: self.status.set("TUN 启动方式已更新，下次开启时生效。"))
 
     def edit_application(self, client=None):
@@ -1436,6 +1581,9 @@ class Picker:
 
     def set_catalog(self, event):
         kind, entries, self.catalog, self.states, renames = event[:5]
+        self.subscription_labels = [dict(id=e.get("id"), name=e["name"],
+                                         http=e.get("kind") == "url" and e.get("source", "").lower().startswith("http://"))
+                                    for e in entries if isinstance(e, dict) and "name" in e]
         if kind == "ready":
             self.apps = event[5]
         current_filter = self.group_combo.get() if self.group_combo.current() > 0 else None
@@ -1608,6 +1756,15 @@ class Picker:
         if kind == "auto_updated":
             self.set_catalog(event)
             return
+        if kind == "options_snapshot":
+            self.extra_options = event[1:4]
+            if event[4]:
+                self.busy = False
+                self.status.set(event[4])
+                if isinstance(self.dialog, SettingsDialog) and self.dialog.winfo_exists():
+                    self.dialog.finish_save()
+                self.controls()
+            return
         if kind == "traffic":
             self.traffic.render(event[1])
             return
@@ -1702,7 +1859,7 @@ class Picker:
         elif kind == "startup_error":
             self.apps, self.states = event[1:3]
             self.status.set(event[-1])
-        elif (kind == "failed" and event[1] in ("system_options", "refresh_paths")
+        elif (kind == "failed" and event[1] in ("system_options", "refresh_paths", "quota_options", "outbound_options")
               and isinstance(self.dialog, SettingsDialog) and self.dialog.winfo_exists()):
             self.dialog.finish_save(event[-1])
             self.status.set(self.dialog.notice.get())

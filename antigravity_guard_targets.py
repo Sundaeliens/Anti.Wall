@@ -123,6 +123,30 @@ def current_entry(client, path):
     return path
 
 
+def _native_package_path(client):
+    """Query only this user's single registered main package, without a shell."""
+    try:
+        packages = _registered_packages(client)
+        if len(packages) != 1:
+            return None
+        full = next(iter(packages))
+        family, publisher = _PACKAGES[client][0].lower().rsplit("_", 1)
+        if not (full.startswith(family + "_") and full.endswith("__" + publisher)):
+            return None
+        size = ctypes.c_uint32(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        result = ctypes.windll.kernel32.GetPackagePathByFullName(
+            ctypes.c_wchar_p(full), ctypes.byref(size), buffer)
+        if not result:
+            location = Path(buffer.value)
+            if (location.is_absolute() and location.name.casefold() == full
+                    and location.parent.name.casefold() == "windowsapps"):
+                return location
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
 def _package_main(client, alias=None):
     family, aliases = _PACKAGES[client]
     name = family.rsplit("_", 1)[0]
@@ -136,10 +160,13 @@ def _package_main(client, alias=None):
     )
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     try:
-        output = subprocess.check_output([str(shell), "-NoProfile", "-NonInteractive", "-Command", command],
-                                         stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
-                                         timeout=15)
-        location = Path(json.loads(output.decode("utf-8-sig")))
+        native = _native_package_path(client)
+        location = native
+        if location is None:
+            output = subprocess.check_output([str(shell), "-NoProfile", "-NonInteractive", "-Command", command],
+                                             stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                                             timeout=15)
+            location = Path(json.loads(output.decode("utf-8-sig")))
         if not location.is_absolute():
             raise ValueError
         manifest = ET.parse(location / "AppxManifest.xml")
@@ -153,6 +180,8 @@ def _package_main(client, alias=None):
                 rel = Path(ext.get("Executable") or app.get("Executable", ""))
                 valid_names = ("claude.exe",) if client == "claude" else ("chatgpt.exe", "codex.exe")
                 if rel.parent == Path("app") and rel.name.lower() in valid_names:
+                    if native and _registered_packages(client) != {native.name.casefold()}:
+                        raise ValueError("桌面包注册状态正在变化。")
                     return location / rel
         raise ValueError
     except (subprocess.SubprocessError, OSError, ValueError, TypeError, ET.ParseError):

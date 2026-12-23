@@ -31,6 +31,10 @@ def _serialized(operation):
     return call
 
 
+class NodeSwitchError(RuntimeError):
+    """A safe, verified rollback outcome for both the UI and the journal."""
+
+
 class ClientRoutes:
     def __init__(self, store, ports=None):
         self.store = store
@@ -40,6 +44,8 @@ class ClientRoutes:
         self.profiles = {}
         self.catalog = {}
         self.cores = {}
+        self.outbound = None
+        self.isolated = set()
         self.prefs = {}
         self.prefs_path = store.data_dir / "client-nodes.json"
         self._prefs_loaded = False
@@ -241,7 +247,8 @@ class ClientRoutes:
         return None
 
     def states(self):
-        return {client: {"enabled": client in self.cores, "choice": self.choice(client), "port": port}
+        return {client: {"enabled": client in self.cores, "choice": self.choice(client), "port": port,
+                         **({"isolated": True} if client in self.isolated else {})}
                 for client, port in self.ports.items()}
 
     @_serialized
@@ -263,25 +270,36 @@ class ClientRoutes:
             return
         if core is None:
             with ExitStack() as setup:
-                core = setup.enter_context(DedicatedCore(profiles=self.profiles, port=port, client=client))
+                core = DedicatedCore(profiles=self.profiles, port=port, client=client)
+                if self.outbound and (adapter := self.outbound.acquire()):
+                    core.interface = adapter.name
+                core = setup.enter_context(core)
                 core.choose(*choice)
+                if core.selected() != choice or not core._owns_listener():
+                    raise NodeSwitchError("开启后未能核实实际节点，已停止该应用代理。")
                 self.remember(client, choice)
                 self.cores[client] = core
+                self.isolated.discard(client)
                 setup.pop_all()
             return
         # Automatic updates leave active sockets on their original snapshot
         # until the user explicitly applies a node or restarts the listener.
-        if core.profiles != self.profiles:
-            core.reload_profiles(self.profiles)
-        core.choose(*choice)
+        checkpoint = core.checkpoint()
+        refresh = core.profiles != self.profiles
         try:
+            if refresh:
+                core.reload_profiles(self.profiles)
+            core.choose(*choice)
+            if core.selected() != choice or not core._owns_listener():
+                raise RuntimeError("内核选择不一致。")
             self.remember(client, choice)
-        except Exception:
+        except Exception as exc:
             try:
-                core.choose(*previous)
-            except Exception:
+                core.restore_selection(checkpoint, previous, reload=refresh)
+            except Exception as rollback:
                 self.disable(client)
-            raise
+                raise NodeSwitchError("切换失败且无法核实原节点，已停止该应用代理。") from rollback
+            raise NodeSwitchError("节点切换失败，已回滚并核实原节点。") from exc
 
     @_serialized
     def disable(self, client):
@@ -315,8 +333,13 @@ class ClientRoutes:
         group, node = choice
         if node not in self.catalog.get(group, ()):
             raise ValueError("用于下载的节点已不可用，请重新选择。")
-        with DedicatedCore(profiles=self.profiles, port=0) as proxy:
+        temporary = DedicatedCore(profiles=self.profiles, port=0)
+        if self.outbound and (adapter := self.outbound.acquire(temporary=True)):
+            temporary.interface = adapter.name
+        with temporary as proxy:
             proxy.choose(group, node)
+            if proxy.selected() != (group, node) or not proxy._owns_listener():
+                raise ValueError("无法核实用于查询的订阅节点。")
             yield proxy.port
 
     def save_subscriptions(self, proposed, refresh_ids, download_via=None):
@@ -336,19 +359,23 @@ class ClientRoutes:
                 if selected is None:
                     removed.append(client)
                     continue
+                reloaded.append((client, core.checkpoint()))
                 core.reload_profiles(profiles, rename=renames)
-                reloaded.append(client)
                 core.choose(*selected)
+                if core.selected() != selected or not core._owns_listener():
+                    raise NodeSwitchError("订阅更新后的节点校验失败。")
             self.store.save(after)
         except Exception:
-            reverse = {new: old for old, new in renames.items()}
-            for client in reversed(reloaded):
+            stopped = []
+            for client, checkpoint in reversed(reloaded):
                 try:
                     core = self.cores[client]
-                    core.reload_profiles(self.profiles, rename=reverse)
-                    core.choose(*self.choice(client))
+                    core.restore_selection(checkpoint, self.choice(client), reload=True)
                 except Exception:
                     self.disable(client)
+                    stopped.append(self._name(client))
+            if stopped:
+                raise NodeSwitchError("订阅回滚无法核实原节点，已停止代理：" + "、".join(stopped))
             raise
         self.entries, self.profiles, self.catalog = after, profiles, catalog
         for client in removed:

@@ -34,6 +34,16 @@ class DomainHistoryTests(unittest.TestCase):
     def rows(self):
         return domains.read_day(self.path, self.today.isoformat())
 
+    def test_read_between_database_creation_and_initial_schema_commit(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("BEGIN")
+            db.execute("CREATE TABLE observations(id INTEGER, day TEXT, last INTEGER)")
+            db.execute("INSERT INTO observations VALUES(1, ?, 123)", (self.today.isoformat(),))
+            self.assertEqual(self.rows(), [])
+            db.commit()
+            self.assertEqual(self.rows()[0]["id"], 1)
+
     def test_history_survives_restart_and_groups_by_route_port_and_identity(self):
         self.assertEqual(self.rows(), [])
         self.assertFalse(self.path.exists())

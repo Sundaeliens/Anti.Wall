@@ -73,6 +73,23 @@ class TrafficTests(unittest.TestCase):
         self.assertEqual(self.snapshot()["up"], 0)
         self.assertEqual(self.snapshot()["today"], 85)
 
+    def test_final_sample_meters_old_provider_and_preserves_other_listeners(self):
+        first, other = core(8, 12), core(5, 5)
+        listeners = {"codex": first, "claude": other}
+        self.meter.poll(listeners, lambda _: ("甲", "node"))
+        first.traffic_sample = core(10, 25).traffic_sample
+        self.meter.next_sync = 0
+        with patch.object(self.meter, "refresh") as refresh:
+            self.meter.poll({"codex": first}, lambda _: ("甲", "node"), final=True)
+            refresh.assert_not_called()
+        self.assertEqual(self.used(), [1045, 1000])
+        self.meter.switched("codex", first, ("乙", "other"))
+        self.meter.next_sync = float("inf")
+        first.traffic_sample = core(18, 32).traffic_sample
+        self.meter.poll(listeners, lambda c: ("乙" if c == "codex" else "甲", "node"))
+        self.assertEqual(self.used(), [1045, 1015])
+        self.assertEqual(self.snapshot()["today"], 60)
+
     def test_tun_system_and_apps_share_provider_without_charging_direct(self):
         proxies = {"system": core(9000, 3000, a=["甲", 15, 15], b=["乙", 10, 25]),
                    "tun": core(80000, 30000, a=["乙", 3, 2]), "claude": core(2, 8)}

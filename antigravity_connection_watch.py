@@ -13,10 +13,19 @@ import time
 from typing import NamedTuple
 
 from antigravity_clients import _GUI_NAMES, _PACKAGES
+from antigravity_guard_targets import _HELPERS, installed_helpers
 
 
 _CLASH_IMAGES = {"verge-mihomo.exe", "verge-mihomo-alpha.exe", "mihomo.exe", "clash.exe",
                  "clash-meta.exe", "clash-win64.exe"}
+_TOOLS = _CLASH_IMAGES | {"python.exe", "pythonw.exe", "unity.exe", "unitypackagemanager.exe",
+                          "antiwall.core.exe", "powershell.exe", "pwsh.exe", "git.exe"}
+_EXTERNAL = "外部子进程"
+_MAIN = "主程序"
+_BUNDLED = "内置组件"
+_UNKNOWN = "待核实组件"
+_V4_ANY = ipaddress.ip_address("0.0.0.0")
+_V6_ANY = ipaddress.ip_address("::")
 
 
 def _public_tcp(address):
@@ -36,6 +45,7 @@ class ConnectionInfo(NamedTuple):
     sampling_failed: bool = False
     alert: RouteAlert | None = None
     recovery: str = ""
+    children: tuple = ()
 
 
 def _store_alias(client, path):
@@ -174,6 +184,16 @@ class _WindowsTables:
             raise ctypes.WinError(ctypes.get_last_error())
         return Path(image.value)
 
+    def process_path(self, pid):
+        handle = self.open_process(0x1000, False, pid)
+        if handle:
+            try:
+                return self.image_path(handle)
+            except OSError:
+                return None
+            finally:
+                self.close(handle)
+
     def matches_image(self, pid, client, path, family):
         if self.session is None or self.session_of(pid) != self.session:
             return False
@@ -198,6 +218,11 @@ class _WindowsTables:
     def connections(self, pids, proxy_pids=(), peer_pids=None, *, local_endpoint=None, established_only=False):
         result = set()
         local_clients, local_proxies = {}, {}
+        # A proxy can itself be the client of a local development server.
+        # Require that it owns the listening end. The TUN control handshake
+        # checks a specific endpoint and can already have closed its listener.
+        need_listener = bool(proxy_pids and peer_pids is not None and local_endpoint is None)
+        listening = set()
         states = (5,) if established_only else (3, 5)  # ESTABLISHED, optionally SYN_SENT
         for version, family, row_type in ((4, socket.AF_INET, _Tcp4), (6, socket.AF_INET6, _Tcp6)):
             if local_endpoint is not None and version != local_endpoint[0].version:
@@ -205,7 +230,7 @@ class _WindowsTables:
             size = w.DWORD()
             buffer = None
             for _ in range(5):
-                error = self.tcp(buffer, ctypes.byref(size), False, family, 4, 0)  # OWNER_PID_CONNECTIONS
+                error = self.tcp(buffer, ctypes.byref(size), False, family, 5 if need_listener else 4, 0)
                 if error == 122:  # ERROR_INSUFFICIENT_BUFFER; table may grow between calls.
                     buffer = ctypes.create_string_buffer(size.value)
                     continue
@@ -221,6 +246,13 @@ class _WindowsTables:
                 raise ValueError("Incomplete TCP table")
             for index in range(count):
                 row = row_type.from_buffer(buffer, offset + index * stride)
+                if need_listener and row.state == 2 and row.pid in proxy_pids:
+                    host = ipaddress.ip_address(bytes(row.local))
+                    if host.version == 6 and host.ipv4_mapped:
+                        host = host.ipv4_mapped
+                    if host.is_loopback or host.is_unspecified:
+                        listening.add((row.pid, socket.ntohs(row.local_port & 0xffff), host))
+                    continue
                 if row.state not in states or (row.pid not in pids and row.pid not in proxy_pids):
                     continue
                 address = ipaddress.ip_address(bytes(row.remote))
@@ -246,7 +278,12 @@ class _WindowsTables:
                         local_proxies[remote, local] = row.pid
         if peer_pids is not None:
             for pair in local_clients.keys() & local_proxies.keys():
-                peer_pids[local_clients[pair]] = local_proxies[pair]
+                peer = local_proxies[pair]
+                host, port = pair[1]
+                # A dual-stack listener on :: can accept IPv4 loopback, too.
+                hosts = (host, _V4_ANY, _V6_ANY) if host.version == 4 else (host, _V6_ANY)
+                if not need_listener or any((peer, port, addr) in listening for addr in hosts):
+                    peer_pids[local_clients[pair]] = peer
         return result
 
 
@@ -299,6 +336,32 @@ def _owners(rows, seeds, identity, previous=None):
     return owners
 
 
+def _process_role(api, pid, rows, owners, roots, paths):
+    """Only downgrade an outside tool. Unreadable helpers remain high priority."""
+    client, born = owners[pid]
+    parent, name = rows[pid]
+    if pid in roots:
+        owner = owners.get(parent)
+        return _BUNDLED if owner and owner[0] == client and owner[1] <= born else _MAIN
+    if client not in _HELPERS:
+        return _UNKNOWN
+    actual = api.process_path(pid)
+    main = paths.get(client)
+    if not isinstance(actual, Path) or not isinstance(main, Path):
+        return _EXTERNAL if name.lower() in _TOOLS else _UNKNOWN
+    if actual == main or actual in (main.parent / rel for rel in _HELPERS[client]):
+        return _BUNDLED
+    if actual.is_relative_to(main.parent):
+        return _BUNDLED
+    # Some official runtimes (CUA, Claude) live outside the desktop folder.
+    if name.lower() in _GUI_NAMES[client] | {Path(rel).name.lower() for rel in _HELPERS[client]}:
+        try:
+            return _BUNDLED if actual in installed_helpers(client, main) else _UNKNOWN
+        except (ValueError, OSError):
+            return _UNKNOWN
+    return _EXTERNAL
+
+
 class ConnectionWatch:
     def __init__(self):
         self._api = None
@@ -313,6 +376,9 @@ class ConnectionWatch:
         self._next_poll = 0.0
         self.other_proxies = {}
         self.public_tcp = set()
+        self._public_roles = {}
+        self._child_routes = {}
+        self._roles = {}
         self.connected = set()
         self._listeners = {}
         self._last_connected = {}
@@ -321,7 +387,8 @@ class ConnectionWatch:
     def snapshot(self, *, tun_active, recovery):
         alerts = self.alerts(tun_active=tun_active)
         return {client: ConnectionInfo(choice, client in self.connected, self._last_connected.get(client),
-                                       self._sampling_failed, alerts.get(client), recovery.get(client, ""))
+                                       self._sampling_failed, alerts.get(client), recovery.get(client, ""),
+                                       self._child_routes.get(client, ()))
                 for client, (port, pid, choice) in self._listeners.items()}
 
     def identities(self, client):
@@ -332,7 +399,11 @@ class ConnectionWatch:
     def alerts(self, *, tun_active):
         # A public socket peer alone cannot identify the outbound node of a TUN flow.
         public = RouteAlert("公网 TCP·TUN 待核", True) if tun_active else RouteAlert("发现公网 TCP")
-        result = dict.fromkeys(self.public_tcp, public)
+        result = {}
+        for client in self.public_tcp:
+            role = self._public_roles.get(client)
+            result[client] = (RouteAlert(role + "外联") if not tun_active and role in (_MAIN, _BUNDLED)
+                              else public)
         for client, peer in self.other_proxies.items():
             if peer == "系统入口":
                 # The shared listener can still select this app's own node.
@@ -340,6 +411,8 @@ class ConnectionWatch:
                     result[client] = RouteAlert("系统入口·待核", True)
             else:
                 result[client] = RouteAlert("其他代理 + 公网" if client in self.public_tcp else peer)
+        for client in self._child_routes:
+            result.setdefault(client, RouteAlert("子进程外联", True))
         return result
 
     def track(self, client, popen):
@@ -369,6 +442,7 @@ class ConnectionWatch:
             self._next_poll = 0
         self.connected.intersection_update(active)
         self.public_tcp.intersection_update(active)
+        self._child_routes = {c: value for c, value in self._child_routes.items() if c in active}
         self.other_proxies = {c: value for c, value in self.other_proxies.items() if c in active}
         check_routes = bool(active_paths or self._known or self._roots)
         if (not check_routes and not paths) or now < self._next_poll:
@@ -386,6 +460,7 @@ class ConnectionWatch:
             self._sampling_failed = True
             self.other_proxies.clear()
             self.public_tcp.clear()
+            self._child_routes.clear()
             self.connected.clear()
             # Observability is optional; API/access failures must not break the proxy worker.
             code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or ""
@@ -455,6 +530,26 @@ class ConnectionWatch:
             peer_pids = {}
             pids = owners | monitored
             sockets = api.connections(pids, proxy_pids, peer_pids) if pids else ()
+            roots = seeds | installations
+            images = dict(paths)
+            roles = {}
+            for pid in {p for p, _, _ in sockets if p in owners}:
+                client, born = owners[pid]
+                key = pid, client, born
+                if key in self._roles:
+                    roles[key] = self._roles[key]
+                    continue
+                if pid not in roots and client in _HELPERS:
+                    main = images.get(client)
+                    if not main or _store_alias(client, Path(main)):
+                        root = next((p for p, (c, _) in roots.items() if c == client), None)
+                        images[client] = api.process_path(root) if root else None
+                roles[key] = _process_role(api, pid, rows, owners, roots, images)
+            self._roles = roles
+            # Disabling a listener or losing PROCESS_QUERY access is not
+            # evidence of exit. Check each previously pinned PID and birth.
+            uncertain = {c for pid, (c, born) in self._known.items()
+                         if pid in rows and pid not in owners and identity(pid) in (None, born)}
         self._monitor_known = monitored
         previous_clients = {client for client, _ in self._known.values()}
         self._known = owners
@@ -462,13 +557,19 @@ class ConnectionWatch:
             journal.event(client, "从 Anti.Wall 启动的进程已退出", detail=f"PID={pid}")
         current_clients = {client for client, _ in owners.values()}
         for client in (previous_clients & ports.keys()) - current_clients - exited.keys():
-            journal.event(client, "已跟踪的客户端进程均已退出")
+            if active_paths is not None and client not in active_paths:
+                journal.event(client, "专用代理已关闭，停止监测客户端连接")
+            elif client in uncertain:
+                journal.event(client, "暂时无法核实进程状态，未确认退出")
+            else:
+                journal.event(client, "已跟踪的客户端进程均已退出")
         for client, (_, pid) in discovered.items():
             journal.event(client, "检测到独立启动的客户端进程", detail=f"PID={pid}；已按安装路径恢复监测")
         current = set()
         observed = set()
         other_proxies = {}
         public_tcp = set()
+        public_roles, children = {}, defaultdict(set)
         connected = set()
         for pid, address, port in sorted(sockets, key=lambda s: (s[0], str(s[1]), s[2])):
             if pid in monitored and _public_tcp(address):
@@ -484,6 +585,8 @@ class ConnectionWatch:
             if pid not in owners:
                 continue
             client, born = owners[pid]
+            role = roles[pid, client, born]
+            child = role == _EXTERNAL
             proxy_port = ports.get(client)
             peer = peer_pids.get((pid, address, port))
             other = None
@@ -496,7 +599,7 @@ class ConnectionWatch:
                 own_peer = (peer is not None and expected == peer if core_pids is not None
                             else image == "antiwall.core.exe")
                 if own_endpoint and own_peer:
-                    if active:
+                    if active and not child:
                         connected.add(client)
                 elif peer is not None and (image == "antiwall.core.exe" or peer in expected_pids.values()):
                     other = "Anti.Wall"
@@ -504,7 +607,7 @@ class ConnectionWatch:
                     other = "Clash"
                 else:
                     continue  # Unverified private port, incomplete handshake or ordinary IPC.
-                if other and active:
+                if other and active and not child:
                     # Use the listener's verified owner. A familiar port number alone
                     # does not establish that this instance will apply its process rules.
                     label = "系统入口" if peer == expected_pids.get("system") else f"{other} :{port}"
@@ -512,13 +615,17 @@ class ConnectionWatch:
                         other_proxies[client] = "多个本地代理"
             else:
                 public = _public_tcp(address)
-                if public and active:
+                if public and active and not child:
                     public_tcp.add(client)
+                    if role == _MAIN or public_roles.get(client) not in (_MAIN, _BUNDLED):
+                        public_roles[client] = role
+            if child and active and (public or other):
+                children[client].add(f"{rows[pid][1]} (PID {pid})")
             expected_port = proxy_port if active else None
             key = (client, born, pid, address, port, other, expected_port)
             if key not in self._seen:
                 host = f"[{address}]" if address.version == 6 else str(address)
-                detail = f"进程={rows[pid][1]} PID={pid} 对端={host}:{port}"
+                detail = f"归属={role}；进程={rows[pid][1]} PID={pid} 对端={host}:{port}"
                 if other:
                     action = "进程连接其他本地代理"
                     detail += f"；{other}（{rows.get(peer, (None, ''))[1]}）"
@@ -538,6 +645,8 @@ class ConnectionWatch:
         for client in self.public_tcp - public_tcp:
             journal.event(client, "当前未再观察到公网 TCP 连接")
         self.other_proxies = other_proxies
+        self._public_roles = public_roles
+        self._child_routes = {c: tuple(sorted(items)) for c, items in children.items()}
         self.public_tcp = public_tcp
         self.connected = connected
         self._seen = current

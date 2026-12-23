@@ -217,6 +217,7 @@ class SubscriptionDialog(tk.Toplevel):
         self._set_catalog(catalog or {})
         self.info = ttk.Label(form, style="Muted.TLabel", wraplength=400)
         self.info.grid(row=8, column=0, sticky="w", pady=(6, 10))
+        self.address.trace_add("write", lambda *_: self._risk_hint())
         actions = ttk.Frame(form)
         actions.grid(row=9, column=0, sticky="ew", pady=(5, 0))
         actions.columnconfigure(2, weight=1)
@@ -241,7 +242,10 @@ class SubscriptionDialog(tk.Toplevel):
     def _redraw_list(self):
         self.items.delete(0, "end")
         for row in self.entries:
-            self.items.insert("end", row["name"])
+            plain = row["kind"] == "url" and row["source"].lower().startswith("http://")
+            self.items.insert("end", row["name"] + ("  · HTTP" if plain else ""))
+            if plain:
+                self.items.itemconfigure("end", foreground="#98500a")
         self.list_heading.configure(text=f"已添加的订阅（{len(self.entries)}）")
 
     def _select(self, event=None):
@@ -271,6 +275,13 @@ class SubscriptionDialog(tk.Toplevel):
         self.notice.set("")
         self._source_changed()
 
+    def _risk_hint(self):
+        if self.kind.get() == "url" and self.address.get().strip().lower().startswith("http://"):
+            self.info.configure(text="⚠ HTTP 明文传输，订阅令牌可能泄露。\n建议使用供应商提供的 HTTPS 链接。",
+                                foreground="#98500a")
+        else:
+            self.info.configure(text="支持 Clash / Mihomo 订阅链接。\n本机下载失败会用已有节点重试。", foreground="")
+
     def _source_changed(self):
         if self.kind.get() == "url":
             self.source_label.configure(text="订阅地址")
@@ -278,7 +289,7 @@ class SubscriptionDialog(tk.Toplevel):
             self.address_entry.grid()
             self.show_url.grid()
             self.download_form.grid()
-            self.info.configure(text="支持 Clash / Mihomo 订阅链接。\n本机下载失败会用已有节点重试。")
+            self._risk_hint()
         else:
             self.source_label.configure(text="本机 Clash Verge 订阅")
             self.address_entry.grid_remove()
@@ -290,7 +301,7 @@ class SubscriptionDialog(tk.Toplevel):
             else:
                 text = ("导入后，节点文件保存在选择器的配置文件夹中。" if self.imports
                         else "本机没有可导入的订阅，可改用订阅链接。")
-            self.info.configure(text=text)
+            self.info.configure(text=text, foreground="")
         self._controls()
 
     def _controls(self):
@@ -354,6 +365,11 @@ class SubscriptionDialog(tk.Toplevel):
         return self.import_files.get(label, "")
 
     def _submit(self, entries, selected, message, refresh_ids=(), *, download=False):
+        if download and any(row["id"] == selected and row["kind"] == "url" and
+                            row["source"].lower().startswith("http://") for row in entries):
+            if not messagebox.askyesno("HTTP 明文订阅", "下载和定时更新可能暴露订阅令牌。即使使用节点也无法替代 HTTPS。"
+                                      "\n仍要继续吗？", parent=self, default=messagebox.NO):
+                return
         via = None
         group = self._download_group()
         if download and group is not None:

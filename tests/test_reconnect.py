@@ -369,6 +369,12 @@ class ReplacementTests(unittest.TestCase):
         self.assertIsNone(self.inspect())
         self.assertIn("多个候选", self.tracked.pending_reason)
 
+    def test_external_process_alone_cannot_trigger_a_restart(self):
+        self.tracked.fingerprint = _fingerprint(self.image)
+        self.api.processes.return_value[21] = (20, "python.exe")
+        self.api.connections.return_value = {(21, ip_address("8.8.8.8"), 443)}
+        self.assertIsNone(self.inspect())
+
     def test_unmarked_restart_remembers_short_public_request_only_for_same_client(self):
         self.tracked.fingerprint = _fingerprint(self.image)
         for addr in ("8.8.8.8", "2606:4700:4700::1111"):

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import antigravity_service_worker as worker
 import antigravity_tun_service as service
 import antigravity_tun_session as session
+from antigravity_outbound import Adapter
 from antigravity_brand import APP_VERSION
 from antigravity_tun_rules import _first_run_patterns
 
@@ -128,13 +129,21 @@ class ServiceModeTests(TestCase):
 
     def test_real_worker_protocol_tun_lifecycle_and_disconnect(self):
         # Service callback uses Windows TCP ownership, with adapter mounting mocked.
+        active = Adapter("a" * 32, "LAN", 12)
+        other = Adapter("b" * 32, "LAN", 13)
+        with patch("antigravity_outbound.adapters", return_value=([active, other], ())):
+            self._exercise_worker(active, other)
+
+    def _exercise_worker(self, active, other):
         for explicit_stop in (False, True):
             data = b"proxies: []"
             source = self.root / (hashlib.sha256(data).hexdigest() + '.yaml')
             source.write_bytes(data)
             marker = 'f' * 64
             with socket.socket() as srv, patch.object(worker,'pinned_engine',return_value=nullcontext()), \
-                    patch.object(session,'TunCore') as factory, patch.object(session, 'tun_ready',return_value=False):
+                    patch.object(session,'TunCore') as factory, patch.object(
+                        session, 'tun_ready', side_effect=lambda: bool(factory.return_value.__enter__.return_value.mount.called
+                                                                      and not factory.return_value.__exit__.called)):
                 srv.bind(('127.0.0.1',0))
                 srv.listen(1)
                 srv.settimeout(5)
@@ -157,11 +166,17 @@ class ServiceModeTests(TestCase):
                         session._read_handshake(channel,marker)
                         tun = session.TunSession()
                         tun.service,tun.sock = True,channel
+                        if explicit_stop:
+                            tun.adapter_id = active.key
                         tun.image = self.root / 'AntiWall-runtime-demo' / session.PRIVATE_CORE_NAME
                         for mode in ('direct','rule'):
                             tun.configure({'group':source,'duplicate':source}, {'mode':mode}, [], {}, tun_apps={})
                         core.mount.assert_called_once()
                         if explicit_stop:
+                            self.assertEqual(factory.return_value.interface, active.name)
+                            tun.adapter_id = other.key
+                            with self.assertRaisesRegex(RuntimeError, "不可更换"):
+                                tun.configure({'group':source,'duplicate':source}, {'mode':'direct'}, [], {}, tun_apps={})
                             tun.__exit__(None,None,None)
                 finally:
                     thread.join(6)
