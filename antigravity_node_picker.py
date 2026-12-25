@@ -808,6 +808,7 @@ def configure_theme(root):
             ("disabled", pale), ("pressed", selected), ("selected", selected), ("active", pale)])
     style.configure("Treeview", rowheight=30, background=white, fieldbackground=white, bordercolor="#bad7f5")
     style.map("Treeview", background=[("selected", "#ddeeff")], foreground=[("selected", "#174c8c")])
+    style.map("Nodes.Treeview", background=[("selected", blue)], foreground=[("selected", white)])
     style.configure("Treeview.Heading", background=pale, foreground=muted, bordercolor=edge, lightcolor=pale,
                     darkcolor=edge, relief="flat", font=("Microsoft YaHei UI", 10, "bold"), padding=(5, 4))
     style.map("Treeview.Heading", background=[("active", selected)])
@@ -1172,7 +1173,7 @@ class Picker:
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(table, columns=("node", "state", "group", "delay"), show="headings",
-                                 selectmode="browse", height=4)
+                                 style="Nodes.Treeview", selectmode="browse", height=4)
         for field, label, width, anchor in (("node", "节点", 158, "w"), ("state", "状态", 92, "center"),
                                             ("group", "订阅", 125, "w"),
                                             ("delay", "延迟", 100, "e")):

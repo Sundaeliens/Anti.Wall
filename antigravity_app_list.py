@@ -23,7 +23,7 @@ from antigravity_connection_watch import ConnectionInfo
 INK = "#12345a"
 MUTED = "#466788"
 BLUE = "#176bc4"
-SELECTED = "#e8f3ff"
+SELECTED = "#cce5ff"
 LINE = "#d4e3f1"
 WHITE = "#ffffff"
 _PRESETS = {"claude", "codex", "antigravity"}
@@ -166,6 +166,8 @@ class _AppRow(tk.Frame):
         self.grid_propagate(False)
         self.rowconfigure(0, weight=1)
         _columns(self)
+        self.accent = tk.Frame(self, width=5, background=WHITE)
+        self.accent.place(x=0, y=0, relheight=1)
         self.name_cell = tk.Frame(self, background=WHITE)
         self.name_cell.grid(row=0, column=0, sticky="nsew", padx=(7, 0))
         self.icon = tk.Label(self.name_cell, bd=0, width=2, fg=BLUE, background=WHITE)
@@ -174,7 +176,7 @@ class _AppRow(tk.Frame):
                              font=("Microsoft YaHei UI", 10, "bold"))
         self.name.pack(side="left", fill="both", expand=True)
         self.node = tk.Label(self, width=1, anchor="w", fg=INK)
-        self.status = tk.Label(self, width=1, anchor="w", takefocus=1, highlightcolor=BLUE)
+        self.status = tk.Label(self, width=1, anchor="w")
         for i, label in enumerate((self.node, self.status), 1):
             label.grid(row=0, column=i, sticky="nsew", padx=3)
         self.toggle = tk.Canvas(self, width=42, height=22, bd=0, highlightthickness=1,
@@ -184,25 +186,31 @@ class _AppRow(tk.Frame):
         self.thumb = self.toggle.create_oval(4, 4, 18, 18, fill=WHITE, outline=WHITE)
         self.actions = tk.Frame(self)
         self.actions.grid(row=0, column=4, sticky="w", padx=(3, 1))
-        self.launch = ttk.Button(self.actions, text="启动", width=4, style="AppRow.TButton",
+        self.launch = ttk.Button(self.actions, text="启动", width=0, style="AppRow.TButton",
                                  command=lambda: owner.on_launch(app_id))
         self.launch.pack(side="left")
         self.more = ttk.Button(self.actions, text="···", width=2, style="AppRow.TButton", command=self.popup)
         self.more.pack(side="left", padx=(4, 0))
-        self.rules = ttk.Button(self.actions, text="规则", width=4, style="AppRow.TButton",
+        self.rules = ttk.Button(self.actions, text="规则", width=0, style="AppRow.TButton",
                                 command=lambda: owner.on_rules(app_id))
         if owner.on_rules:
             self.rules.pack(side="left", padx=(4, 0))
-        self.cells = (self, self.name_cell, self.icon, self.name, self.node, self.status)
+        self.details = ttk.Button(self.actions, text="详情", width=0, style="AppRow.TButton",
+                                  command=self.show_connection)
+        self.details.pack(side="left", padx=(4, 0))
+        # Keep all actions visible when Windows scales the button text.
+        action_width = sum(button.winfo_reqwidth() + 4 for button in self.actions.pack_slaves())
+        self.columnconfigure(4, minsize=action_width)
+        owner.header.columnconfigure(4, minsize=action_width)
+        self.cells = (self, self.name_cell, self.icon, self.name, self.node, self.status, self.accent)
         for widget in self.cells:
             widget.bind("<Button-1>", self.select)
             widget.configure(cursor="hand2")
-        for widget in (*self.cells, self.toggle, self.actions, self.launch, self.more, self.rules):
+        for widget in (*self.cells, self.toggle, self.actions, self.launch, self.more, self.rules, self.details):
             widget.bind("<MouseWheel>", owner.wheel, add="+")
             widget.bind("<FocusIn>", lambda event: owner.reveal(self), add="+")
         for key in ("<Button-1>", "<Return>", "<space>"):
             self.toggle.bind(key, self.toggle_proxy)
-            self.status.bind(key, self.show_connection)
         self.bind("<Return>", self.select)
         self.bind("<space>", self.select)
         self.bind("<Up>", lambda event: owner.move(self.app_id, -1))
@@ -220,7 +228,7 @@ class _AppRow(tk.Frame):
             self.owner.on_toggle(self.app_id)
         return "break"
 
-    def show_connection(self, event=None):
+    def show_connection(self):
         info = self.observation
         address = f"127.0.0.1:{self.port}" if self.port else "未配置"
         node = " / ".join(self.choice) if self.choice else "未选节点"
@@ -242,7 +250,6 @@ class _AppRow(tk.Frame):
                 lines.append("发现专用端口以外的连接，请查看连接日志核对代理链。")
             lines.append("\n这里仅检查应用与本机专用端口的连接。\n出口 IP 和目标服务可用性需另行确认。")
         messagebox.showinfo(f"{self.name['text']} · 连接详情", "\n".join(lines), parent=self.winfo_toplevel())
-        return "break"
 
     def popup(self):
         if not self.available:
@@ -277,9 +284,10 @@ class _AppRow(tk.Frame):
             return
         self.signature = signature
         bg = SELECTED if selected else WHITE
-        self.configure(bg=bg, highlightbackground="#8cb8ed" if selected else LINE)
+        self.configure(bg=bg, highlightbackground=BLUE if selected else LINE)
         for widget in (*self.cells[1:], self.actions):
             widget.configure(bg=bg)
+        self.accent.configure(bg=BLUE if selected else WHITE)
         self.icon.configure(fg=BLUE)
         if path != self.icon_path:
             self.icon_path = path
@@ -289,7 +297,7 @@ class _AppRow(tk.Frame):
                             width=self.owner.icon_size if self.image else 2)
         self.name.configure(text=name)
         self.node.configure(text=node)
-        self.status.configure(text=f"{self.status_text}  ›", fg=color)
+        self.status.configure(text=self.status_text, fg=color)
         self.toggle.configure(bg=bg, highlightbackground=bg, cursor="hand2" if available else "arrow")
         self.toggle.itemconfigure(self.track, fill=(BLUE if enabled else "#93a5b9") if available else "#b1c3d5")
         x = 30 if enabled else 11
@@ -314,7 +322,7 @@ class AppList(ttk.Frame):
         line_height = font.Font(root=self, font=("Microsoft YaHei UI", 10)).metrics("linespace")
         self.icon_size = max(18, line_height)
         self.row_height = max(34, line_height + 15)
-        header = tk.Frame(self, bg="#eff6ff")
+        self.header = header = tk.Frame(self, bg="#eff6ff")
         _columns(header)
         header.grid(row=0, column=0, sticky="ew")
         for i, caption in enumerate(_HEADINGS):

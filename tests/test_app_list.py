@@ -4,11 +4,13 @@ import tkinter as tk
 import unittest
 from pathlib import Path
 from queue import Queue
+from tkinter import ttk
 from unittest.mock import patch
 
 from antigravity_app_list import AppEditor, AppList, _icon_pixels
 from antigravity_clients import default_client_path
 from antigravity_connection_watch import ConnectionInfo, RouteAlert
+from antigravity_node_picker import Picker
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Store application aliases")
@@ -70,6 +72,43 @@ class AppListUiTests(unittest.TestCase):
         self.assertFalse(row.winfo_exists())
 
     @patch("antigravity_app_list.messagebox.showinfo")
+    def test_status_clicks_select_only_and_both_lists_keep_their_highlight(self, show):
+        with patch("antigravity_node_picker.Thread"), patch.object(Picker, "_ensure_tray"), \
+                patch.object(self.root, "after"):
+            picker = Picker(self.root, (None, None))
+        picker.busy = False
+        picker.catalog = {"A": ["one", "two"]}
+        picker.states["codex"].update(enabled=True, choice=("A", "one"))
+        picker.refresh_nodes()
+        self.root.update()
+        rows = picker.app_list.rows
+        codex, other = rows["codex"], rows["antigravity"]
+        for row, x in ((codex, codex.status.winfo_width() - 3), (other, 10), (codex, 10)):
+            row.status.event_generate("<Button-1>", x=x, y=8)
+            self.root.update()
+            self.assertEqual(picker.client, row.app_id)
+            self.assertNotIn("›", row.status["text"])
+            self.assertNotEqual(row.accent["background"], row["background"])
+            self.assertNotEqual(codex["background"], other["background"])
+            show.assert_not_called()
+
+        picker.tree.selection_set(picker.rows[("A", "two")])
+        self.root.update()
+        self.assertEqual(picker.node_marks, {("A", "one"): "使用中", ("A", "two"): "待应用"})
+        self.assertEqual(picker.states["codex"]["choice"], ("A", "one"))
+        self.assertTrue(picker.commands.empty())
+        style = ttk.Style(self.root)
+        for focus in ("focus", "!focus"):
+            for prop in ("background", "foreground"):
+                self.assertEqual(style.lookup(picker.tree["style"], prop, ("selected", focus)),
+                                 style.lookup("Primary.TButton", prop))
+        self.assertEqual(codex.details.winfo_width(), codex.details.winfo_reqwidth())
+        codex.details.invoke()
+        show.assert_called_once()
+        self.assertIn("Codex", show.call_args.args[0])
+        self.assertIn("A / one", show.call_args.args[1])
+
+    @patch("antigravity_app_list.messagebox.showinfo")
     def test_status_priority_and_details_follow_the_active_choice(self, show):
         listing = AppList(self.root, *([self.fail] * 5))
         listing.pack(fill="x")
@@ -83,8 +122,8 @@ class AppListUiTests(unittest.TestCase):
             self.assertIn(label, listing.rows["editor"].status["text"])
 
         render(sample, "空闲")
-        status = listing.rows["editor"].status
-        status.event_generate("<Button-1>")
+        button = listing.rows["editor"].details
+        button.invoke()
         show.assert_called_once()
         details = show.call_args.args[1]
         self.assertIn("127.0.0.1:18005", details)
@@ -94,11 +133,11 @@ class AppListUiTests(unittest.TestCase):
         recovery = sample._replace(connected=True, recovery="等待窗口就绪")
         render(recovery, "接回中")
         render(recovery._replace(alert=RouteAlert("发现公网 TCP")), "发现公网 TCP")
-        status.event_generate("<Button-1>")
+        button.invoke()
         self.assertIn("等待窗口就绪", show.call_args.args[1])
         states["editor"]["choice"] = ("B", "node")
         render(sample, "等待连接")
-        status.event_generate("<Button-1>")
+        button.invoke()
         self.assertIn("B / node", show.call_args.args[1])
         self.assertNotIn("最近观察到专用连接", show.call_args.args[1])
         states["editor"]["enabled"] = False
