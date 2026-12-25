@@ -63,13 +63,42 @@ class AppListUiTests(unittest.TestCase):
             self.assertEqual(row.status["fg"], "#9b5312" if alert.check_only else "#b42318")
         self.assertIs(listing.rows["app-7"], row)
         self.assertEqual(listing.canvas.yview(), view)
-        self.assertEqual(row.node["text"], "node")
+        self.assertEqual(row.node["text"], "【group】node")
         row.toggle_proxy(None)
         row.launch.invoke()
         self.assertEqual(calls, [("toggle", "app-7"), ("launch", "app-7")])
         self.assertFalse(listing.rows["app-1"].launch.instate(("!disabled",)))
         listing.render({}, {}, None)
         self.assertFalse(row.winfo_exists())
+
+    def test_applied_node_tracks_changed_subscription_even_when_node_name_is_unchanged(self):
+        listing = AppList(self.root, *([self.fail] * 5))
+        listing.pack(fill="x")
+        apps = {"codex": {"name": "Codex"}, "editor": {"name": "编辑器"}}
+        states = {"codex": {"enabled": True}, "editor": {"enabled": False, "choice": ("订阅甲", "日本02")}}
+        for group in ("订阅甲", "订阅乙", "新名称"):
+            states["codex"]["choice"] = (group, "日本02")
+            listing.render(apps, states, "codex")
+            self.root.update()
+            self.assertEqual(listing.rows["codex"].node["text"], f"【{group}】日本02")
+            self.assertEqual(listing.rows["editor"].node["text"], "【订阅甲】日本02")
+        states["codex"]["choice"] = None
+        listing.render(apps, states, "codex")
+        self.assertEqual(listing.rows["codex"].node["text"], "未选节点")
+
+    @patch("antigravity_app_list.messagebox.showinfo")
+    def test_long_names_share_the_column_and_details_keep_both_full_names(self, show):
+        listing = AppList(self.root, *([self.fail] * 5))
+        listing.pack(fill="x")
+        choice = ("订阅" * 24, "日本02" * 16)
+        listing.render({"editor": {"name": "编辑器"}}, {"editor": {"choice": choice}}, "editor")
+        self.root.update()
+        row = listing.rows["editor"]
+        text = row.node["text"]
+        self.assertRegex(text, r"^【订阅.*…】日本.*…$")
+        self.assertLessEqual(listing.node_font.measure(text), row.node.winfo_width() - 2 * int(row.node["padx"]))
+        row.details.invoke()
+        self.assertIn(f"【{choice[0]}】{choice[1]}", show.call_args.args[1])
 
     @patch("antigravity_app_list.messagebox.showinfo")
     def test_status_clicks_select_only_and_both_lists_keep_their_highlight(self, show):
@@ -96,6 +125,7 @@ class AppListUiTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(picker.node_marks, {("A", "one"): "使用中", ("A", "two"): "待应用"})
         self.assertEqual(picker.states["codex"]["choice"], ("A", "one"))
+        self.assertEqual(codex.node["text"], "【A】one")
         self.assertTrue(picker.commands.empty())
         style = ttk.Style(self.root)
         for focus in ("focus", "!focus"):
@@ -106,7 +136,7 @@ class AppListUiTests(unittest.TestCase):
         codex.details.invoke()
         show.assert_called_once()
         self.assertIn("Codex", show.call_args.args[0])
-        self.assertIn("A / one", show.call_args.args[1])
+        self.assertIn("【A】one", show.call_args.args[1])
 
     @patch("antigravity_app_list.messagebox.showinfo")
     def test_status_priority_and_details_follow_the_active_choice(self, show):
@@ -127,7 +157,7 @@ class AppListUiTests(unittest.TestCase):
         show.assert_called_once()
         details = show.call_args.args[1]
         self.assertIn("127.0.0.1:18005", details)
-        self.assertIn("A / node", details)
+        self.assertIn("【A】node", details)
         self.assertIn("最近观察到专用连接", details)
         render(sample._replace(sampling_failed=True), "采样失败")
         recovery = sample._replace(connected=True, recovery="等待窗口就绪")
@@ -138,7 +168,7 @@ class AppListUiTests(unittest.TestCase):
         states["editor"]["choice"] = ("B", "node")
         render(sample, "等待连接")
         button.invoke()
-        self.assertIn("B / node", show.call_args.args[1])
+        self.assertIn("【B】node", show.call_args.args[1])
         self.assertNotIn("最近观察到专用连接", show.call_args.args[1])
         states["editor"]["enabled"] = False
         render(sample, "未开启")

@@ -28,13 +28,27 @@ LINE = "#d4e3f1"
 WHITE = "#ffffff"
 _PRESETS = {"claude", "codex", "antigravity"}
 _HEADINGS = ("应用", "已应用节点", "连接状态", "代理开关", "操作")
-_WIDTHS = (21, 27, 22, 11, 19)
+_NODE_LABEL = "【{}】{}"
+_WIDTHS = (21, 30, 21, 9, 19)
 _MODES = {"env": "标准代理环境变量", "chromium": "Chromium / Electron 启动参数"}
 
 
 def _columns(frame):
     for col, weight in enumerate(_WIDTHS):
         frame.columnconfigure(col, weight=weight, uniform="app-columns")
+
+
+def _fit_text(text, width, measure):
+    if measure(text) <= width:
+        return text
+    low, high = 0, len(text)
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if measure(text[:mid] + "…") <= width:
+            low = mid
+        else:
+            high = mid
+    return text[:low] + "…"
 
 
 def _alias_icon_source(path, kernel):
@@ -175,7 +189,9 @@ class _AppRow(tk.Frame):
         self.name = tk.Label(self.name_cell, anchor="w", width=1, fg=INK,
                              font=("Microsoft YaHei UI", 10, "bold"))
         self.name.pack(side="left", fill="both", expand=True)
-        self.node = tk.Label(self, width=1, anchor="w", fg=INK)
+        self.choice = None
+        self.node = tk.Label(self, width=1, anchor="w", fg=INK, font=owner.node_font, bd=0, padx=3)
+        self.node.bind("<Configure>", self.display_node)
         self.status = tk.Label(self, width=1, anchor="w")
         for i, label in enumerate((self.node, self.status), 1):
             label.grid(row=0, column=i, sticky="nsew", padx=3)
@@ -228,10 +244,23 @@ class _AppRow(tk.Frame):
             self.owner.on_toggle(self.app_id)
         return "break"
 
+    def display_node(self, event=None):
+        if not self.choice:
+            self.node.configure(text="未选节点")
+            return
+        group, node = self.choice
+        measure = self.owner.node_font.measure
+        width = self.node.winfo_width() - 2 * int(self.node["padx"]) - measure(_NODE_LABEL.format("", ""))
+        if width > 0:
+            # Share the space on long names and keep both parts identifiable.
+            group = _fit_text(group, max(width * 2 // 5, width - measure(node)), measure)
+            node = _fit_text(node, width - measure(group), measure)
+        self.node.configure(text=_NODE_LABEL.format(group, node))
+
     def show_connection(self):
         info = self.observation
         address = f"127.0.0.1:{self.port}" if self.port else "未配置"
-        node = " / ".join(self.choice) if self.choice else "未选节点"
+        node = _NODE_LABEL.format(*self.choice) if self.choice else "未选节点"
         lines = [f"连接状态    {self.status_text}", f"专用端口    {address}", f"已保存节点    {node}"]
         if self.enabled:
             if info.recovery and info.alert:
@@ -268,18 +297,20 @@ class _AppRow(tk.Frame):
     def update_row(self, app, state, selected, available, pending, observed):
         enabled = bool(state.get("enabled"))
         choice = state.get("choice")
-        node = str(choice[1]) if choice else "未选节点"
         name = app.get("name") or self.app_id
         path = str(app.get("path") or "")
         port = state.get("port") or app.get("port")
         self.preset = self.app_id in _PRESETS or app.get("kind") == "preset"
         self.available = available
-        self.enabled, self.port, self.choice = enabled, port, choice
+        self.enabled, self.port = enabled, port
+        if self.signature is None or self.choice != choice:
+            self.choice = choice
+            self.display_node()
         self.observation = observed if enabled and observed and observed.choice == choice else ConnectionInfo()
         self.status_text, color = _connection_status(enabled, pending, self.observation)
         if state.get("isolated") and not enabled and not pending:
             self.status_text, color = "● 已停止放行 · 待校验", "#b42318"
-        signature = (enabled, node, name, path, selected, available, self.status_text, color)
+        signature = (enabled, name, path, selected, available, self.status_text, color)
         if self.signature == signature:
             return
         self.signature = signature
@@ -296,7 +327,6 @@ class _AppRow(tk.Frame):
         self.icon.configure(image=self.image or "", text=name[:1].upper(),
                             width=self.owner.icon_size if self.image else 2)
         self.name.configure(text=name)
-        self.node.configure(text=node)
         self.status.configure(text=self.status_text, fg=color)
         self.toggle.configure(bg=bg, highlightbackground=bg, cursor="hand2" if available else "arrow")
         self.toggle.itemconfigure(self.track, fill=(BLUE if enabled else "#93a5b9") if available else "#b1c3d5")
@@ -316,6 +346,7 @@ class AppList(ttk.Frame):
         self.rows = {}
         self.order = ()
         self.selected = None
+        self.node_font = font.nametofont("TkDefaultFont", root=self)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         ttk.Style(self).configure("AppRow.TButton", padding=(4, 2))
